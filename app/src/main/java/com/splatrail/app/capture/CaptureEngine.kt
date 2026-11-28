@@ -442,6 +442,7 @@ class CaptureEngine(
             width = still.width, height = still.height,
             quality = quality.code, sharpness = still.stats.sharpness, meanLuma = still.stats.meanLuma,
             exposureNs = exposure?.exposureNs, iso = exposure?.iso,
+            clippedFraction = still.stats.clippedFraction,
         )
         saverBacklog.incrementAndGet()
         saver.execute {

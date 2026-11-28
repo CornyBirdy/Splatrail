@@ -19,7 +19,14 @@ import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-data class ExportOptions(val includePoints: Boolean = true, val applyScale: Boolean = true)
+data class ExportOptions(
+    val includePoints: Boolean = true,
+    val applyScale: Boolean = true,
+    /** Write a RealityScan .xmp pose prior beside each image. */
+    val realityScanXmp: Boolean = true,
+    /** Keyframes to leave out, usually the ones the pre-export check flagged. */
+    val excludeIds: Set<Long> = emptySet(),
+)
 
 /**
  * Lays a session out the way splatting trainers expect:
@@ -28,7 +35,9 @@ data class ExportOptions(val includePoints: Boolean = true, val applyScale: Bool
  *   sparse/0/cameras.txt, images.txt, points3D.txt     COLMAP text model
  *   transforms.json                                    Nerfstudio / Instant-NGP
  *   sparse_pc.ply                                      seed cloud for splatfacto
+ *   images/000001.xmp ...                              RealityScan draft pose priors (optional)
  *   splatrail.json                                     capture metadata
+ *   NEXT_STEPS.txt                                     what to do with it on the PC
  */
 class SessionExporter(private val context: Context, private val repo: SessionRepository) {
 
@@ -39,8 +48,10 @@ class SessionExporter(private val context: Context, private val repo: SessionRep
 
     private suspend fun export(sessionId: Long, options: ExportOptions, sink: Sink, onProgress: (Float) -> Unit) {
         val session = repo.dao.getSession(sessionId) ?: error("Session not found")
-        val keyframes = repo.dao.getKeyframes(sessionId).filter { repo.imageFile(sessionId, it.fileName).exists() }
-        require(keyframes.isNotEmpty()) { "This scan has no frames to export" }
+        val available = repo.dao.getKeyframes(sessionId).filter { repo.imageFile(sessionId, it.fileName).exists() }
+        val keyframes = available.filter { it.id !in options.excludeIds }
+        require(available.isNotEmpty()) { "This scan has no frames to export" }
+        require(keyframes.isNotEmpty()) { "Every frame is excluded; turn off \"Leave out flagged photos\" to export anyway" }
         val scale = if (options.applyScale) session.scaleFactor else 1f
         val frames = keyframes.map { ExportFrame(it.fileName, it.intrinsics, it.pose, it.exposureNs, it.iso) }
         val points = if (options.includePoints) PointCloudStore.load(repo.pointsFile(sessionId)).takeIf { it.size > 0 } else null
@@ -52,14 +63,26 @@ class SessionExporter(private val context: Context, private val repo: SessionRep
         sink.write("transforms.json") {
             it.write(TransformsWriter.write(frames, scale, if (points != null) "sparse_pc.ply" else null).toByteArray())
         }
-        sink.write("splatrail.json") { it.write(metadata(session, keyframes, scale, points?.size ?: 0).toByteArray()) }
+        val excluded = available.size - keyframes.size
+        sink.write("splatrail.json") { it.write(metadata(session, keyframes, scale, points?.size ?: 0, excluded, options).toByteArray()) }
+        val guide = NextSteps.Context(rootName(session), points?.size ?: 0, options.realityScanXmp, scaled = scale != 1f)
+        sink.write("NEXT_STEPS.txt") { it.write(NextSteps.asText(guide).toByteArray()) }
+        val cameras = ColmapWriter.distinctCameras(frames)
         keyframes.forEachIndexed { i, k ->
             sink.write("images/${k.fileName}") { out -> repo.imageFile(sessionId, k.fileName).inputStream().use { it.copyTo(out) } }
+            if (options.realityScanXmp) {
+                val frame = frames[i]
+                sink.write("images/${RealityScanWriter.sidecarName(k.fileName)}") {
+                    it.write(RealityScanWriter.xmp(frame, scale, cameras.indexOf(frame.intrinsics) + 1).toByteArray())
+                }
+            }
             onProgress((i + 1f) / keyframes.size)
         }
     }
 
-    private fun metadata(s: SessionEntity, frames: List<KeyframeEntity>, scale: Float, points: Int): String {
+    private fun metadata(
+        s: SessionEntity, frames: List<KeyframeEntity>, scale: Float, points: Int, excluded: Int, options: ExportOptions,
+    ): String {
         fun n(v: Float) = String.format(Locale.US, "%.6f", v)
         val subject = if (s.subjectX != null && s.subjectY != null && s.subjectZ != null) {
             "[${n(s.subjectX * scale)}, ${n(s.subjectY * scale)}, ${n(s.subjectZ * scale)}]"
@@ -71,6 +94,7 @@ class SessionExporter(private val context: Context, private val repo: SessionRep
               "created_at_ms": ${s.createdAt},
               "frames": ${frames.size},
               "marginal_frames": ${frames.count { it.quality != 0 }},
+              "excluded_frames": $excluded,
               "still_source": "${s.stillSource}",
               "exposure_locked": ${s.exposureLocked},
               "pose_source": "arcore",
@@ -79,10 +103,13 @@ class SessionExporter(private val context: Context, private val repo: SessionRep
               "measured_scale_factor": ${n(s.scaleFactor)},
               "units": "metres",
               "world_up": [0, 1, 0],
+              "colmap_world": "ARCore world turned 180 degrees about X: (x, y, z) -> (x, -y, -z), so +Y is down",
+              "realityscan_xmp": ${options.realityScanXmp},
+              "realityscan_world": "ARCore world turned 90 degrees about X: (x, y, z) -> (x, -z, y), so +Z is up",
               "subject_center": $subject,
               "subject_radius": ${s.subjectRadius?.let { n(it * scale) } ?: "null"},
               "seed_points": $points,
-              "notes": "Images are stored in native sensor orientation (landscape). Poses are ARCore's, not bundle-adjusted: enable camera/pose optimisation in your trainer."
+              "notes": "World coordinates here (subject_center) and in transforms.json / sparse_pc.ply are ARCore's. Images are stored in native sensor orientation (landscape). Poses are ARCore's, not bundle-adjusted: enable camera/pose optimisation in your trainer. No lens distortion is exported."
             }
         """.trimIndent() + "\n"
     }
@@ -151,6 +178,7 @@ class SessionExporter(private val context: Context, private val repo: SessionRep
                         "jpg" -> "image/jpeg"
                         "json" -> "application/json"
                         "txt" -> "text/plain"
+                        // Including .xmp and .ply: a specific type could make the provider append its own extension.
                         else -> "application/octet-stream"
                     }
                     val doc = dir(path.substringBeforeLast('/', "")).createFile(mime, name) ?: error("Can't create $path")

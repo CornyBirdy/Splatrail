@@ -51,8 +51,14 @@ device: no account, no cloud.
 
 - Review shows the camera poses in 3D (drag to orbit, pinch to zoom) beside the photos.
   Tap cameras or thumbnails to select and delete bad frames, or select all marginal ones at once.
+- **Before you export** checks the scan: photos much softer than their neighbours, photos
+  too dark, too bright or blown out, too few photos, how much of the dome around the subject
+  is covered (or around the point the cameras circle, if no subject was set), and places where
+  neighbouring photos jump too far to overlap. Flagged photos are left out unless you say
+  otherwise; serious problems ask for an "Export anyway" first.
 - Export shares a zip through the Android share sheet, saves a zip, or writes loose files
-  into a folder you pick.
+  into a folder you pick. The Export screen, and NEXT_STEPS.txt inside the export, explain what
+  to do next in LichtFeld Studio and RealityScan.
 
 ## Build and install
 
@@ -116,13 +122,16 @@ The phone needs *Google Play Services for AR*; the app prompts to install or upd
   sparse/0/cameras.txt       COLMAP text model, PINHOLE camera
   sparse/0/images.txt        one pose per image, no 2D observations
   sparse/0/points3D.txt      depth-sampled seed points (empty if none)
-  transforms.json            Nerfstudio / Instant-NGP
+  transforms.json            Nerfstudio / Instant-NGP / LichtFeld
   sparse_pc.ply              the same seed points, referenced by transforms.json
+  images/000001.xmp ...      RealityScan draft pose priors (optional, on by default)
   splatrail.json             capture metadata (scale, subject centre, lock state)
+  NEXT_STEPS.txt             what to do with it on the PC
 ```
 
 | Trainer | How to load |
 | --- | --- |
+| LichtFeld Studio | *File > Import Dataset* and pick the scan folder (the one holding `images/` and `sparse/`), or `LichtFeld-Studio -d <scan> -o <output>`. Turn on *Pose Refinement* (`--pose-opt`). |
 | Nerfstudio | `ns-train splatfacto --data <scan>` (reads `transforms.json`), or `ns-train splatfacto --data <scan> colmap --colmap-path sparse/0` |
 | gsplat | `python examples/simple_trainer.py default --data_dir <scan> --data_factor 1` |
 | Original 3DGS | `python train.py -s <scan>` |
@@ -130,17 +139,36 @@ The phone needs *Google Play Services for AR*; the app prompts to install or upd
 
 Conventions, for anyone reading the files directly:
 
-- World frame is ARCore's: metres, +Y up (gravity aligned), origin where the session started.
+- ARCore's world frame: metres, +Y up (gravity aligned), origin where the session started.
+  `transforms.json`, `sparse_pc.ply` and `splatrail.json` use it.
 - `transforms.json` holds camera-to-world matrices with OpenGL camera axes (+X right, +Y up,
   -Z forward). This is what ARCore reports, so poses pass through unchanged.
-- COLMAP files hold world-to-camera with OpenCV axes (+Y down, +Z forward): the same pose with
-  Y and Z flipped, then inverted.
+- COLMAP files hold world-to-camera with OpenCV axes (+Y down, +Z forward), in ARCore's world
+  turned 180 degrees about X, so +Y points down: (x, y, z) becomes (x, -y, -z) for poses and
+  `points3D.txt` alike. That is the up axis COLMAP reconstructions normally have and what
+  LichtFeld Studio and the 3DGS viewers assume, and it is exactly what LichtFeld makes of
+  `transforms.json` too, so its COLMAP and transforms loaders give the same, upright scene.
+- RealityScan `.xmp` files hold a row-major world-to-camera rotation (computer-vision camera
+  axes) and the camera centre, in a +Z-up world: ARCore's turned 90 degrees about X,
+  (x, y, z) becomes (x, -z, y). Poses are draft priors (`xcr:PosePrior="initial"`) and
+  intrinsics an initial calibration, so RealityScan adjusts both and solves lens distortion.
 - Images are saved in the sensor's native orientation (landscape) with no EXIF rotation, and
   the poses match that. Shooting in portrait gives sideways JPEGs and a correctly upright
   reconstruction.
 - Poses come from ARCore, not bundle adjustment. They are good, not perfect: **turn on camera
   pose optimisation** in your trainer (Nerfstudio: `--pipeline.model.camera-optimizer.mode SO3xR3`;
-  gsplat: `--pose_opt`). Or use the poses as priors and let COLMAP / GLOMAP refine them.
+  gsplat: `--pose_opt`; LichtFeld: *Pose Refinement*). Or use the poses as priors and let
+  RealityScan, COLMAP or GLOMAP refine them.
+
+### RealityScan with ARCore poses as a starting point
+
+With *RealityScan pose priors* on, every photo gets a `.xmp` sidecar with the same name.
+Add the `images/` folder to RealityScan and each photo picks up its sidecar as a draft pose,
+which RealityScan uses as a starting position and refines while aligning. Then export the
+alignment as COLMAP (RealityScan 2.1 or newer) with undistorted images and train that in
+LichtFeld. If tracking drifted badly and the priors hurt, delete the `.xmp` files and align
+from the photos alone. The sidecar layout follows RealityScan's documented XMP format; it has
+not yet been tried on a real Splatrail scan.
 
 ## How it is put together
 
@@ -153,7 +181,9 @@ app/src/main/java/com/splatrail/app/
              CoverageDome      viewing-direction cells, completion, where-to-go-next hint
              LoopClosure       measure drift at the start point and distribute it
              Intrinsics        rescales ARCore intrinsics to the still stream
-  export/    ColmapWriter, TransformsWriter, PlyWriter, SessionExporter
+  export/    ColmapWriter, TransformsWriter, PlyWriter, RealityScanWriter, SessionExporter
+             QualityGate       the pre-export check
+             NextSteps         LichtFeld / RealityScan instructions (screen and NEXT_STEPS.txt)
   data/      Room entities and DAO, DataStore settings, files on disk
   ui/        Home, Settings, Capture, Review, Export (Compose)
 ```
@@ -181,7 +211,8 @@ Some decisions worth knowing about:
   - if the view stays black, turn on **Compatibility mode** in Settings (plain ARCore, no
     locks, AR-resolution photos).
 - No lens distortion is exported (ARCore does not provide it). Phone main cameras are close
-  to pinhole after the ISP; let the trainer optimise intrinsics if edges look soft.
+  to pinhole after the ISP; let the trainer optimise intrinsics if edges look soft, or align in
+  RealityScan first, which solves distortion, and train on its undistorted export.
 - The Fold 5 has no depth sensor. ARCore's Depth API still works there (depth from motion),
   but the cloud is coarser than a ToF phone's and needs some movement before it appears.
 - A scan cannot be resumed after leaving the capture screen: ARCore's world frame does not
