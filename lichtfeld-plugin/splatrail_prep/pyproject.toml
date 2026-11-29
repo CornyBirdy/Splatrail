@@ -1,0 +1,12 @@
+[project]
+name = "splatrail_prep"
+version = "0.1.0"
+description = "Prepare a Splatrail / video / photo dataset for training: frame extraction, COLMAP alignment, quality check, one-click import."
+authors = [{name = "Splatrail"}]
+dependencies = ["Pillow"]
+
+[tool.lichtfeld]
+hot_reload = true
+plugin_api = ">=1,<2"
+lichtfeld_version = ">=0.4.2"
+required_features = []
