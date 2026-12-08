@@ -319,6 +319,21 @@ class PanelTest(unittest.TestCase):
         labels = ui.labels()
         self.assertLess(labels.index("Running...##sp_run"), labels.index("5/100 images · estimating time left..."))
 
+    def test_draw_errors_are_contained(self):
+        p = self.panel(source_kind=tl.PHOTOS)
+
+        def broken(ui):
+            raise ValueError("bad widget")
+        p._draw_views = broken
+        p.draw(FakeUI(open_all=True))  # must not raise
+        p.draw(FakeUI(open_all=True))
+        self.assertEqual(sum("bad widget" in x for x in p._log), 0)  # photos mode has no views section
+        p.s["source_kind"] = tl.OSV360
+        p.draw(FakeUI(open_all=True))
+        p.draw(FakeUI(open_all=True))
+        self.assertEqual(sum("bad widget" in x for x in p._log), 1)  # logged once, not every frame
+        self.assertIn("draw error: ValueError: bad widget", self.mp.PANEL_LOG.read_text())
+
     def test_settings_autosave(self):
         p = self.panel()
         p._saved_at = 0

@@ -111,6 +111,8 @@ class MainPanel(lf.ui.Panel):
         self._loaded_path = ""
         self._trace_draw, self._fh_off_at = False, 0.0
         self._fh_file = None
+        self._last_draw_error = ""
+        self._beat_at = 0.0
         self._detect_tools()
 
     # ---- settings and tools ------------------------------------------------------------------
@@ -265,6 +267,16 @@ class MainPanel(lf.ui.Panel):
         except Exception:
             pass
 
+    def _heartbeat(self):
+        """While a job runs, a breadcrumb every 30 s, so the panel log shows how far it got if LichtFeld closes."""
+        if not self._busy:
+            return
+        now = time.monotonic()
+        if now - self._beat_at >= 30:
+            self._beat_at = now
+            el = self._eta.elapsed() if self._eta else 0
+            trace(f"running {int(el)} s: {self._status} ({self._progress:.0%})")
+
     def _cancel(self):
         if self._job:
             self._job.cancel()
@@ -386,7 +398,19 @@ class MainPanel(lf.ui.Panel):
 
     # ---- UI: main flow ----------------------------------------------------------------------
     def draw(self, ui):
+        """Never lets an error escape into LichtFeld: it is logged and the breadcrumb file gets it."""
+        try:
+            self._draw(ui)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if msg != self._last_draw_error:
+                self._last_draw_error = msg
+                trace("draw error: " + msg)
+                self.log("Panel error (the job keeps running): " + msg)
+
+    def _draw(self, ui):
         self._poll_job()
+        self._heartbeat()
         if self._autoload and not self._busy:
             path, self._autoload = self._autoload, ""
             self._load_dataset(path, auto=True)
