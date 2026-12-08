@@ -32,9 +32,14 @@ METHOD_LABELS = ["GLOMAP (default, fastest)", "COLMAP (classic)", "RealityScan"]
 @dataclass(frozen=True)
 class Tool:
     key: str
-    label: str  # shown next to its Browse button
+    label: str
     name: str  # executable name for PATH lookup
     install: str  # one line: where to get it
+    short: str = ""  # row label in Tool paths
+
+    def __post_init__(self):
+        if not self.short:
+            object.__setattr__(self, "short", self.label.split(" (")[0])
 
 
 TOOLS = {
@@ -45,7 +50,7 @@ TOOLS = {
     "colmap": Tool("colmap", "COLMAP (colmap.exe)", "colmap",
                    "Get the CUDA build from github.com/colmap/colmap/releases and pick bin\\colmap.exe"),
     "glomap": Tool("glomap", "glomap.exe (only for COLMAP 3.x)", "glomap",
-                   "Not needed with COLMAP 4.0+, which has GLOMAP built in"),
+                   "Not needed with COLMAP 4.0+, which has GLOMAP built in", short="glomap (3.x)"),
     "realityscan": Tool("realityscan", "RealityScan (RealityScan.exe)", "RealityScan",
                         "Install RealityScan from the Epic Games Launcher"),
 }
@@ -73,10 +78,28 @@ def _globbed(patterns_deep: list[str], patterns_shallow: list[str], home: Path, 
     return sorted(set(out), reverse=True)  # newest-looking version folder first
 
 
+INSTALLED_EXE = {"colmap": "colmap.exe", "osvtool": "osvtool.exe", "ffmpeg": "ffmpeg.exe"}
+
+
+def installed_by_plugin(key: str, tools_dir: Path | None = None) -> list[str]:
+    """Copies the panel's Install button unzipped into <tools_dir>/<key>/<zip name>/..."""
+    from . import installer
+    exe = INSTALLED_EXE.get(key)
+    if not exe:
+        return []
+    base = (tools_dir or installer.TOOLS_DIR) / key
+    found = glob.glob(str(base / "*" / "**" / exe), recursive=True)
+    return sorted(found, key=lambda p: (Path(p).parent.name.lower() not in ("bin", "cli"), len(Path(p).parts)))
+
+
 def guesses(key: str, home: Path | None = None, drive: Path | None = None) -> list[str]:
     """Likely install locations on Windows, in the order they are tried after PATH."""
     home = home or Path.home()
     drive = drive or Path(os.environ.get("SystemDrive", "C:") + "/")
+    return installed_by_plugin(key, home / ".lichtfeld" / "splatrail_prep_tools") + _guesses(key, home, drive)
+
+
+def _guesses(key: str, home: Path, drive: Path) -> list[str]:
     if key == "colmap":
         # The release zip unzips to colmap-x64-windows-cuda\bin\colmap.exe (sometimes one folder deeper).
         return pl.COLMAP_GUESSES + _globbed(
@@ -167,7 +190,7 @@ def needed_tools(kind: int, method: int, *, has_osv: bool, align: bool = True) -
 
 
 def run_problems(s: dict, paths: dict[str, str]) -> tuple[list[str], list[str]]:
-    """What stops a run, for the lines next to Run Pipeline: (things to pick, missing tools)."""
+    """What stops a run, for the lines next to Run Pipeline: (things to pick, keys of missing tools)."""
     kind = int(s.get("source_kind", OSV360))
     src = s.get("source", "")
     todo: list[str] = []
@@ -179,10 +202,15 @@ def run_problems(s: dict, paths: dict[str, str]) -> tuple[list[str], list[str]]:
         todo.append("Pick an output folder.")
     need = needed_tools(kind, int(s.get("method", GLOMAP)), has_osv=kind == OSV360 and input_has_osv(src),
                         align=bool(s.get("align360", True)))
-    missing = [missing_text(k) for k in need if not is_usable(paths.get(k, ""))]
+    missing = [k for k in need if not is_usable(paths.get(k, ""))]
     return todo, missing
+
+
+INSTALLABLE = {"colmap", "osvtool", "ffmpeg"}
 
 
 def missing_text(key: str) -> str:
     t = TOOLS[key]
-    return f"{t.label.split(' (')[0]} not found. {t.install}, or set it under Tool paths."
+    if key in INSTALLABLE:
+        return f"{t.short} not found. Press Install below, or pick it under Advanced > Tool paths."
+    return f"{t.short} not found. {t.install}, or pick it under Advanced > Tool paths."
