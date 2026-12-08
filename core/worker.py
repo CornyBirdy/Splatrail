@@ -79,7 +79,7 @@ def run(job_dir: Path) -> dict:
     out = Output(job_dir, spec.get("extra_logs", []))
     runner = pl.Runner(out.log)
     threading.Thread(target=watch_cancel, args=(job_dir, runner), daemon=True).start()
-    result = {"ok": False, "status": "", "error": "", "dataset": None, "scores": [], "tool_path": ""}
+    result = {"ok": False, "status": "", "error": "", "dataset": None, "scores": [], "tool_path": "", "info": None}
     try:
         if spec["job"] == "install":
             key = spec["key"]
@@ -91,6 +91,9 @@ def run(job_dir: Path) -> dict:
             {"prepare": j._job_prepare, "check": j._job_check, "prune": j._job_prune}[spec["job"]](runner)
             result["dataset"] = str(j._dataset_root()) if j._dataset_root() else None
             result["scores"] = [dataclasses.asdict(x) for x in j._scores]
+            if j._info is not None:  # the panel shows this as is; it no longer re-reads the dataset itself
+                result["info"] = {"ok": j._info.ok, "binary_model": j._info.binary_model,
+                                  "issues": [[i.level, i.text] for i in j._info.issues]}
         result["ok"], result["status"] = True, "Done"
         out.set("Done", 1.0)
     except pl.Cancelled:

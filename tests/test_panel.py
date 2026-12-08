@@ -82,6 +82,9 @@ class PanelTest(unittest.TestCase):
         self.mp.SETTINGS = self.d / "settings.json"
         self.mp.tl.detect = lambda key, **kw: ""  # don't search this machine
         self.mp.jp.JOB_DIR = self.d / "job"
+        self.mp.PANEL_LOG = self.d / "panel.log"
+        self.loads = []
+        self.mp.lf.load_file = lambda path, **k: self.loads.append((path, k.get("is_dataset")))
         self.mp.dialogs.browse_file = lambda title, f="", start="": self.dialog.get("file", "")
 
     def tearDown(self):
@@ -218,7 +221,40 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(p._info.ok)
         self.assertEqual([x.name for x in p._scores if x.flagged], ["0003.jpg"])
         self.assertTrue(any("1 of 40" in x or "flagged" in x.lower() or "sharp" in x.lower() for x in p._log), p._log)
-        self.assertIn("Import into LichtFeld##sp_import", self._labels(p))
+        # The finished dataset is loaded into LichtFeld once, on the frame after the result is drawn.
+        p.draw(FakeUI())
+        self.assertEqual(self.loads, [(str(ds), True)])
+        self.assertNotIn("Load dataset into LichtFeld##sp_import", self._labels(p))
+        p.draw(FakeUI())
+        self.assertEqual(len(self.loads), 1)
+        crumbs = self.mp.PANEL_LOG.read_text()
+        for step in ("job started: check", "worker exited", "job finished: Done", "drew the finished result",
+                     "load_file start", "load_file returned"):
+            self.assertIn(step, crumbs)
+
+    def test_failed_load_leaves_button(self):
+        p = self.panel(source_kind=tl.DATASET, source=str(self.d))
+        p._info = types.SimpleNamespace(ok=True, binary_model=False, issues=[])
+
+        def boom(*a, **k):
+            raise RuntimeError("no GPU")
+        self.mp.lf.load_file = boom
+        p._autoload = str(self.d)
+        p.draw(FakeUI())
+        self.assertTrue(any("loading the dataset failed: no GPU" in x for x in p._log))
+        self.assertIn("Load dataset into LichtFeld##sp_import", self._labels(p))
+        self.mp.lf.load_file = lambda path, **k: self.loads.append((path, k.get("is_dataset")))
+        p.draw(FakeUI(press={"sp_import"}))
+        self.assertEqual(self.loads, [(str(self.d), True)])
+
+    def test_already_loaded_is_not_reloaded(self):
+        p = self.panel(source_kind=tl.DATASET, source=str(self.d))
+        p._info = types.SimpleNamespace(ok=True, binary_model=False, issues=[])
+        self.mp.lf.dataset_params = lambda: types.SimpleNamespace(has_params=lambda: True, data_path=str(self.d))
+        p._autoload = str(self.d)
+        p.draw(FakeUI())
+        self.assertEqual(self.loads, [])
+        self.assertIn("Dataset is already loaded in LichtFeld.", p._log)
 
     def test_prepare_cancel_stops_tool_and_writes_run_log(self):
         imgs = self.d / "photos"

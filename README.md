@@ -43,7 +43,9 @@ the left, control on the right, Browse buttons at the end of the row):
 3. **Output**: press **Browse**, or paste a path.
 4. **Alignment**: GLOMAP (default), COLMAP or RealityScan.
 5. **Run Pipeline** (or **Check Dataset** for an already aligned dataset). The log is right under it,
-   then **Import into LichtFeld** once the dataset passes the check.
+   then the finished dataset is **loaded into LichtFeld automatically**, ready to train, once it passes
+   the check (skipped if it is already loaded or training is running; **Load dataset into LichtFeld** stays
+   as a button if loading fails).
 
 If a tool the run needs is missing, one short line above Run says so. For COLMAP, OpenOSV and FFmpeg
 there is an **Install** button right under it (see *Installing tools* below). Everything else is under
@@ -66,6 +68,11 @@ Every log line is flushed to disk as it is written, so even a hard crash leaves 
   if the worker process itself crashed)
 - `<output folder>\splatrail_prep_run.log`: every pipeline run for that output, appended
 - `%USERPROFILE%\.lichtfeld\splatrail_prep_tools\install.log`: every Install
+- `%USERPROFILE%\.lichtfeld\splatrail_prep_panel.log`: breadcrumbs from the panel inside LichtFeld (job
+  started, worker exited, result drawn, dataset load started / returned). If LichtFeld closes, the last
+  line shows the last thing the panel did.
+- `%USERPROFILE%\.lichtfeld\splatrail_prep_faulthandler.log`: a Python traceback if LichtFeld crashes
+  inside Python code while a job runs or in the 30 s after it ends
 
 LichtFeld Studio itself only writes a log file when started with `--log-file <path>`, for example
 `LichtFeld-Studio.exe --log-file C:\temp\lichtfeld.log`. Newer versions also write
@@ -110,7 +117,7 @@ Launcher and has no Install button.
 how many images got a pose, NaN poses, duplicate positions, several cameras, missing seed points,
 and per-image sharpness (variance of the Laplacian relative to the set's median) plus odd image sizes.
 **Remove flagged** drops blurry images from `images.txt` (backup `images.txt.bak`) and moves the files
-to `images_rejected/`. **Import into LichtFeld** loads the dataset for training.
+to `images_rejected/`. After a run or check that passes, the dataset is loaded into LichtFeld automatically (once).
 
 Settings (paths, fps, options) are remembered in `%USERPROFILE%\.lichtfeld\splatrail_prep.json` as you
 change them. Tools are found automatically: on `PATH`, in the paths you already picked in SplatReady,

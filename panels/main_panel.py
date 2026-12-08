@@ -6,11 +6,13 @@ sits in collapsed sections underneath. Browse buttons use LichtFeld's own dialog
 """
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import lichtfeld as lf
 
@@ -46,6 +48,22 @@ DEFAULTS = {"source_kind": OSV360, "source": "", "output": "", "fps": 2.0, "colm
             "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
             "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
             "nadir": 40.0, "align360": True}
+
+
+PANEL_LOG = Path.home() / ".lichtfeld" / "splatrail_prep_panel.log"
+
+
+def trace(msg: str):
+    """Breadcrumbs from inside LichtFeld, flushed at once: if LichtFeld closes, the last line shows
+    what the panel was doing."""
+    try:
+        PANEL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if PANEL_LOG.exists() and PANEL_LOG.stat().st_size > 1_000_000:
+            PANEL_LOG.unlink()
+        with open(PANEL_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
 
 
 def load_settings(path: Path | None = None) -> dict:
@@ -89,6 +107,10 @@ class MainPanel(lf.ui.Panel):
         self._job: jp.JobProcess | None = None
         self._job_kind, self._job_key = "", ""
         self._probe_proc = None
+        self._autoload = ""
+        self._loaded_path = ""
+        self._trace_draw, self._fh_off_at = False, 0.0
+        self._fh_file = None
         self._detect_tools()
 
     # ---- settings and tools ------------------------------------------------------------------
@@ -223,6 +245,25 @@ class MainPanel(lf.ui.Panel):
             return
         self._job_kind, self._job_key = job, extra.get("key", "")
         self._busy = True
+        trace(f"job started: {job} (worker pid {self._job.proc.pid}, python {python})")
+        self._faulthandler(True)
+
+    def _faulthandler(self, on: bool):
+        """While a job runs and for 30 s after, Python's faulthandler writes a traceback to
+        splatrail_prep_faulthandler.log if LichtFeld crashes inside Python code. Left alone if something
+        else (LichtFeld itself) already enabled it."""
+        try:
+            if on and not faulthandler.is_enabled():
+                self._fh_file = open(PANEL_LOG.with_name("splatrail_prep_faulthandler.log"), "a")
+                self._fh_file.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} enabled\n")
+                self._fh_file.flush()
+                faulthandler.enable(file=self._fh_file, all_threads=True)
+            elif not on and self._fh_file:
+                faulthandler.disable()
+                self._fh_file.close()
+                self._fh_file = None
+        except Exception:
+            pass
 
     def _cancel(self):
         if self._job:
@@ -243,8 +284,10 @@ class MainPanel(lf.ui.Panel):
             return
         for line in job.new_lines():
             self.log(line)
+        trace("worker exited, reading its result")
         r = job.result or {}
         self._job = None
+        self._trace_draw, self._fh_off_at = True, time.monotonic() + 30
         self._busy = False
         if self._eta:
             self._eta.finish()
@@ -262,15 +305,17 @@ class MainPanel(lf.ui.Panel):
         if self._job_kind == "prepare" and self.s.get("source_kind") == OSV360 and not self.s.get("align360"):
             self._info, self._scores, self._dataset = None, [], None
             return
-        if r.get("dataset"):
-            if self.s["source_kind"] != DATASET:
-                self._dataset = Path(r["dataset"])
-            try:
-                self._info = cm.inspect_dataset(Path(r["dataset"]))
-            except Exception as e:
-                self.log(f"ERROR: reading the dataset failed: {e}")
-                self._info = None
+        if r.get("dataset") and self.s["source_kind"] != DATASET:
+            self._dataset = Path(r["dataset"])
+        info = r.get("info")
+        self._info = None
+        if info:
+            self._info = SimpleNamespace(ok=bool(info["ok"]), binary_model=bool(info["binary_model"]),
+                                         issues=[cm.Issue(lvl, txt) for lvl, txt in info["issues"]])
         self._scores = [q.ImageScore(**x) for x in r.get("scores", [])]
+        trace(f"job finished: {r.get('status')}; dataset {r.get('dataset')}; ok={bool(info and info['ok'])}")
+        if self._info and self._info.ok and r.get("dataset") and self._job_kind in ("prepare", "check"):
+            self._autoload = r["dataset"]  # loaded on the next frame, after this one has drawn the result
 
     def _dataset_root(self) -> Path | None:
         if self.s["source_kind"] == DATASET and self.s["source"]:
@@ -300,17 +345,51 @@ class MainPanel(lf.ui.Panel):
             return "exhaustive"
         return "sequential" if video else "exhaustive"
 
-    def _import(self):
-        root = self._dataset_root()
-        if not root:
+    def _loaded_in_lichtfeld(self, path: str) -> bool:
+        try:
+            params = lf.dataset_params()
+            if params and params.has_params() and params.data_path:
+                return os.path.normcase(os.path.abspath(params.data_path)) == os.path.normcase(os.path.abspath(path))
+        except Exception:
+            pass
+        return path == self._loaded_path
+
+    def _load_dataset(self, path: str, auto: bool):
+        """Load the dataset into LichtFeld, ready to train. Called from draw() on the UI thread, the way
+        SplatReady's Import button calls lf.load_file."""
+        if self._loaded_in_lichtfeld(path):
+            self._loaded_path = path
+            if auto:
+                self.log("Dataset is already loaded in LichtFeld.")
             return
-        path = str(root)
-        lf.ui.schedule_on_ui_thread(lambda: lf.load_file(path, is_dataset=True))
-        self.log(f"Importing {path}")
+        try:
+            if lf.is_training_active():
+                self.log("Training is running, so the dataset was not loaded. Press Load dataset when it stops.")
+                return
+        except Exception:
+            pass
+        out_dir = str(Path(path).parent.parent / "output")
+        self.log(f"Loading {path} into LichtFeld (training output goes to {out_dir})...")
+        trace(f"load_file start: {path}")
+        try:
+            lf.load_file(path, is_dataset=True, output_path=out_dir)
+        except TypeError:  # older LichtFeld without output_path
+            lf.load_file(path, is_dataset=True)
+        except Exception as e:
+            trace(f"load_file failed: {e}")
+            self.log(f"ERROR: loading the dataset failed: {e}. Press Load dataset to try again, or use "
+                     f"LichtFeld's own File > Import dataset on {path}.")
+            return
+        trace("load_file returned")
+        self._loaded_path = path
+        self.log("Dataset loaded. Check the training settings and press Start training.")
 
     # ---- UI: main flow ----------------------------------------------------------------------
     def draw(self, ui):
         self._poll_job()
+        if self._autoload and not self._busy:
+            path, self._autoload = self._autoload, ""
+            self._load_dataset(path, auto=True)
         s = self.s
         busy = self._busy
         scale = ui.get_dpi_scale()
@@ -377,9 +456,10 @@ class MainPanel(lf.ui.Panel):
             if self._eta:
                 for line in self._eta.lines():
                     ui.text_disabled(line)
-        if not busy and self._info and self._info.ok:
-            if ui.button_styled("Import into LichtFeld##sp_import", "success", (-1, 28 * scale)):
-                self._import()
+        root = self._dataset_root()
+        if not busy and self._info and self._info.ok and root and str(root) != self._loaded_path:
+            if ui.button_styled("Load dataset into LichtFeld##sp_import", "success", (-1, 28 * scale)):
+                self._load_dataset(str(root), auto=False)
 
         # Log, right under Run
         if ui.collapsing_header("Log##sp_log", default_open=True):
@@ -397,7 +477,7 @@ class MainPanel(lf.ui.Panel):
             else:
                 ui.text_disabled("No log output yet.")
 
-        if self._info and ui.collapsing_header("Check results##sp_results", default_open=True):
+        if self._info and not busy:
             self._draw_report(ui, busy)
 
         # Advanced: everything else, collapsed until needed.
@@ -406,6 +486,12 @@ class MainPanel(lf.ui.Panel):
         ui.text_disabled("Advanced (the defaults are fine to start)")
         self._draw_advanced(ui, kind)
         self._autosave()
+        if self._trace_draw:
+            self._trace_draw = False
+            trace("drew the finished result")
+        if self._fh_off_at and time.monotonic() > self._fh_off_at and not self._busy:
+            self._fh_off_at = 0.0
+            self._faulthandler(False)
 
     # ---- UI: advanced sections -------------------------------------------------------------
     def _draw_advanced(self, ui, kind):
@@ -530,25 +616,26 @@ class MainPanel(lf.ui.Panel):
                          + str(inst.TOOLS_DIR) + "; nothing downloaded is run.")
 
     def _draw_report(self, ui, busy):
+        """Plain lines only (no nested sections), from the summary the worker sent."""
         info = self._info
-        if not info:
-            return
         ui.separator()
         for i in info.issues:
-            ui.text_colored(("[!] " if i.level == "error" else "") + i.text, COLORS[i.level])
+            ui.text_colored(("[!] " if i.level == "error" else "") + i.text, COLORS.get(i.level, GREY))
         if info.ok and not info.issues:
             ui.text_colored("Dataset looks good.", GREEN)
+        if not self._scores:
+            return
         flagged = [x for x in self._scores if x.flagged]
-        if self._scores:
-            ui.label(q.summarise(self._scores))
-            if flagged:
-                if ui.collapsing_header(f"Flagged images ({len(flagged)})"):
-                    for x in flagged[:60]:
-                        ui.text_colored(f"{x.name}: {x.reason}", AMBER)
-                ui.begin_disabled(busy or info.binary_model)
-                if ui.button_styled(f"Remove {len(flagged)} flagged from dataset", "warning"):
-                    self._start("prune")
-                ui.end_disabled()
-                ui.text_disabled("Edits images.txt (backup kept) and moves files to images_rejected/.")
-            else:
-                ui.text_colored("No blurry or odd-sized images.", GREEN)
+        ui.text_disabled(q.summarise(self._scores))
+        if not flagged:
+            ui.text_colored("No blurry or odd-sized images.", GREEN)
+            return
+        for x in flagged[:10]:
+            ui.text_disabled(f"{x.name}: {x.reason}")
+        if len(flagged) > 10:
+            ui.text_disabled(f"... and {len(flagged) - 10} more")
+        ui.begin_disabled(busy or info.binary_model)
+        if ui.button_styled("Remove flagged images##sp_prune", "warning", (-1, 0)):
+            self._start("prune")
+        ui.end_disabled()
+        ui.text_disabled("Edits images.txt (backup kept) and moves files to images_rejected/.")
