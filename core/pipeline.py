@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -357,24 +358,99 @@ def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: b
     return und
 
 
+def running_pids(exe_name: str) -> set[int]:
+    """PIDs of running processes whose image name is exe_name (e.g. RealityScan.exe). Windows only;
+    elsewhere (and on any error) it returns an empty set, so callers simply don't wait."""
+    if sys.platform != "win32" or not exe_name:
+        return set()
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, errors="replace", timeout=20,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except Exception:
+        return set()
+    pids = set()
+    for line in out.splitlines():
+        parts = [x.strip('"') for x in line.split('","')]
+        if len(parts) > 1 and parts[0].lower() == exe_name.lower() and parts[1].isdigit():
+            pids.add(int(parts[1]))
+    return pids
+
+
+def kill_pids(pids: set[int]):
+    if sys.platform != "win32":
+        return
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            pass
+
+
+RS_WAIT_LIMIT = 8 * 3600   # seconds; a big RealityScan alignment can take hours
+RS_POLL = 5.0
+RS_ALREADY_RUNNING = ("RealityScan is already running (look for its icon in the Windows system tray, "
+                      "near the clock). Right-click it and choose Exit, or end RealityScan.exe in Task Manager, "
+                      "then press Run Pipeline again. A second copy can't start headless while one is open.")
+
+
+def wait_for_exit(r: Runner, exe_name: str, ignore: set[int], what: str,
+                  limit: float | None = None, poll: float | None = None) -> bool:
+    """Wait while a process named exe_name (other than the PIDs in ignore) is running. Logs once a minute,
+    honours cancel (killing what it waits on). Returns True if it waited at all."""
+    limit = RS_WAIT_LIMIT if limit is None else limit
+    poll = RS_POLL if poll is None else poll
+    t0 = time.monotonic()
+    last_note = t0
+    waited = False
+    while True:
+        pids = running_pids(exe_name) - ignore
+        if not pids:
+            return waited
+        if not waited:
+            r.log(f"{what} is still working in the background (process {', '.join(map(str, sorted(pids)))}); "
+                  "waiting for it to finish...")
+            waited = True
+        if r.cancelled:
+            kill_pids(pids)
+            raise Cancelled()
+        now = time.monotonic()
+        if now - t0 > limit:
+            raise RuntimeError(f"{what} was still running after {int(limit // 60)} minutes; gave up waiting. "
+                               f"Close it from the system tray and run again.")
+        if now - last_note >= 60:
+            r.log(f"  {what} still working ({int((now - t0) // 60)} min)")
+            last_note = now
+        time.sleep(poll)
+
+
 def align_realityscan(r: Runner, realityscan: str, images: Path, work: Path,
                       on_step: Callable[[int, int, str], None] | None = None) -> Path:
     """RealityScan headless alignment, ported from SplatReady's core/realityscan_processor.py.
 
     Same command line, same output layout (work/undistorted/{images, sparse/0}) and the same clean-up
     of RealityScan 2.0 / 2.1 output quirks. work is the equivalent of SplatReady's <output>/colmap.
+
+    Differences from SplatReady: refuses to start while another RealityScan is open (the new one can
+    hand the job to it and return at once), waits for RealityScan to really exit before reading the
+    export, and reports a missing export as a plain error instead of a traceback.
     """
     if not images.exists():
         raise FileNotFoundError(f"Images folder not found: {images}")
     if not realityscan or not Path(realityscan).exists():
         raise FileNotFoundError(f"RealityScan executable not found: {realityscan or '(not set)'}. Install "
                                 "RealityScan from the Epic Games Launcher and set RealityScan.exe.")
+    exe_name = Path(realityscan).name
+    if running_pids(exe_name):
+        raise RuntimeError(RS_ALREADY_RUNNING)
     project_dir = work
     und = project_dir / "undistorted"
     und_images = und / "images"
-    sparse_0 = und / "sparse" / "0"
+    sparse_dir = und / "sparse"
+    sparse_0 = sparse_dir / "0"
     if und.exists():  # a rerun must not mix in last run's images (SplatReady doesn't clear; we do)
-        shutil.rmtree(und)
+        shutil.rmtree(und, ignore_errors=True)
     for d in (und_images, sparse_0):
         d.mkdir(parents=True, exist_ok=True)
     project_file = project_dir / "realityscan_project.rsproj"
@@ -388,14 +464,19 @@ def align_realityscan(r: Runner, realityscan: str, images: Path, work: Path,
            "-exportUndistortedImages", str(und_images), "-save", str(project_file), "-quit"]
     if on_step:
         on_step(0, 2, "Aligning in RealityScan (headless)")
+    t0 = time.monotonic()
     r.run(cmd)
+    # RealityScan.exe can return straight away while the real work carries on in another process.
+    if wait_for_exit(r, exe_name, set(), "RealityScan"):
+        r.log(f"RealityScan finished after {int((time.monotonic() - t0) // 60)} min")
     if on_step:
         on_step(1, 2, "Collecting RealityScan export")
+    sparse_0.mkdir(parents=True, exist_ok=True)   # never assume the folder survived the run
+    und_images.mkdir(parents=True, exist_ok=True)
     r.log("Registration exported" if registration_file.exists() else "Warning: registration.txt was not created")
     n = len(list(und_images.glob("*")))
     r.log(f"Exported {n} undistorted images" if n else "Warning: no undistorted images were exported")
     # RealityScan 2.1 nests sparse/0/sparse/0/{cameras,images,points3D}.txt; move them up.
-    sparse_dir = und / "sparse"
     for name in ("cameras.txt", "images.txt", "points3D.txt"):
         target = sparse_0 / name
         if target.exists() and (name != "points3D.txt" or target.stat().st_size > 200):
@@ -406,15 +487,20 @@ def align_realityscan(r: Runner, realityscan: str, images: Path, work: Path,
                 r.log(f"  Copied {name} from {f.parent}")
                 break
     # RealityScan 2.0 drops images into sparse/0, 2.1 makes nested folders: remove both.
-    for item in sparse_0.iterdir():
+    for item in list(sparse_0.iterdir()):
         if item.is_dir():
             shutil.rmtree(item, ignore_errors=True)
         elif item.suffix.lower() != ".txt":
-            item.unlink()
+            item.unlink(missing_ok=True)
     for extra in ("registration.txt", "imagelist.lst"):
         (sparse_0 / extra).unlink(missing_ok=True)
-    missing = [n for n in ("cameras.txt", "images.txt") if not (sparse_0 / n).exists()]
+    missing = [m for m in ("cameras.txt", "images.txt") if not (sparse_0 / m).exists()]
     if missing:
+        if not n:
+            raise RuntimeError("RealityScan finished without exporting an alignment (no cameras and no "
+                               "undistorted images). Make sure RealityScan is fully closed, including its "
+                               "system tray icon, then run again. If it fails again, open RealityScan, add the "
+                               "images folder and press Align once to see whether the images align at all.")
         raise RuntimeError(f"RealityScan did not export {', '.join(missing)}. Try aligning once in the "
                            "RealityScan app to check the images align.")
     return und

@@ -44,6 +44,7 @@ class T(unittest.TestCase):
         self.imgs.mkdir()
         self.colmap = fake_tool(self.d, "colmap", COLMAP_BODY)
         pl._colmap_info_cache.clear()
+        self._real_pids = pl.running_pids
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -190,6 +191,53 @@ reg.write_text('reg'); (reg.parent / 'stray.jpg').write_bytes(b'x')
         self.assertEqual(sorted(p.name for p in s0.iterdir()), ["cameras.txt", "images.txt", "points3D.txt"])
         self.assertIn("x" * 300, (s0 / "points3D.txt").read_text())
         self.assertTrue((und / "images" / "a.jpg").exists())
+
+    def test_realityscan_refuses_when_already_open(self):
+        rs = fake_tool(self.d, "RealityScan", "")
+        pl.running_pids = lambda name: {4242}
+        try:
+            with self.assertRaises(RuntimeError) as e:
+                pl.align_realityscan(self.r, rs, self.imgs, self.d / "work")
+        finally:
+            pl.running_pids = self._real_pids
+        self.assertIn("system tray", str(e.exception))
+        self.assertEqual(self.calls("RealityScan"), [])
+
+    def test_realityscan_waits_for_background_process(self):
+        # The launched exe returns at once (it handed off); the export only appears once the background
+        # process ends. align_realityscan must wait for it instead of reading an empty folder.
+        rs = fake_tool(self.d, "RealityScan", "")
+        state = {"polls": 0}
+        def pids(name):
+            if not self.calls("RealityScan"):
+                return set()        # nothing open before we launch
+            state["polls"] += 1
+            if state["polls"] < 3:
+                return {777}
+            und = self.d / "work" / "undistorted"
+            (und / "images" / "a.jpg").write_bytes(b"x")
+            for n in ("cameras.txt", "images.txt"):
+                (und / "sparse" / "0" / n).write_text("# " + n)
+            return set()
+        pl.running_pids = pids
+        old = pl.RS_POLL
+        pl.RS_POLL = 0.01
+        try:
+            und = pl.align_realityscan(self.r, rs, self.imgs, self.d / "work")
+        finally:
+            pl.running_pids, pl.RS_POLL = self._real_pids, old
+        self.assertTrue((und / "sparse" / "0" / "cameras.txt").exists())
+        self.assertTrue(any("still working in the background" in l for l in self.logs), self.logs)
+
+    def test_realityscan_no_export_is_a_clear_error(self):
+        # Exits without exporting anything, and even removes sparse/0: no FileNotFoundError traceback.
+        rs = fake_tool(self.d, "RealityScan", """
+reg = pathlib.Path(a[a.index('-exportRegistration') + 1])
+shutil.rmtree(reg.parent.parent)
+""")
+        with self.assertRaises(RuntimeError) as e:
+            pl.align_realityscan(self.r, rs, self.imgs, self.d / "work")
+        self.assertIn("without exporting an alignment", str(e.exception))
 
     def test_realityscan_missing_exe(self):
         with self.assertRaises(FileNotFoundError) as e:

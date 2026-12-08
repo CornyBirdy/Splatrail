@@ -171,7 +171,10 @@ the panel warns if your COLMAP has no GPU support.
 then the same fix-ups SplatReady does for RealityScan 2.0 and 2.1 output (moving nested
 `sparse\0\sparse\0\*.txt` up, removing stray images and `registration.txt`). Install RealityScan from the
 Epic Games Launcher; the panel looks in `C:\Program Files\Epic Games\RealityScan_2.1` and `_2.0`.
-One difference from SplatReady: the old `undistorted` folder is cleared first so reruns don't mix.
+Differences from SplatReady: the old `undistorted` folder is cleared first so reruns don't mix; the run
+stops with a clear message if RealityScan is already open (close it from the system tray first, since a
+second copy hands the job to the open one and returns at once); after the launch it waits until no
+RealityScan.exe is left running before reading the export; and an empty export is reported in plain words.
 Masks from the 360 path are not passed to RealityScan.
 
 ## 360 video and Osmo 360 .osv
