@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -19,6 +18,7 @@ from ..core import colmap_model as cm
 from ..core import dialogs
 from ..core import eta
 from ..core import installer as inst
+from ..core import jobproc as jp
 from ..core import osv360 as osv
 from ..core import pipeline as pl
 from ..core import quality as q
@@ -79,14 +79,16 @@ class MainPanel(lf.ui.Panel):
         self._log_total = 0  # lines ever logged, to scroll the log box only when something new arrives
         self._log_seen = 0
         self._status, self._progress, self._busy = "Idle", 0.0, False
-        self._runner: pl.Runner | None = None
         self._info: cm.DatasetInfo | None = None
         self._scores: list[q.ImageScore] = []
         self._dataset: Path | None = None
         self._problems: tuple[list[str], list[str]] = ([], [])
         self._problems_at = 0.0
-        self._detecting = False
+        self._detecting = False  # kept for the Tool paths text; detection is synchronous now
         self._eta: eta.Eta | None = None
+        self._job: jp.JobProcess | None = None
+        self._job_kind, self._job_key = "", ""
+        self._probe_proc = None
         self._detect_tools()
 
     # ---- settings and tools ------------------------------------------------------------------
@@ -105,22 +107,11 @@ class MainPanel(lf.ui.Panel):
             self._save()
 
     def _detect_tools(self):
-        """Find missing tools in the background (globbing install folders can take a moment).
-
-        A saved or browsed path is kept while the file still exists."""
-        if self._detecting:
-            return
-        self._detecting = True
-
-        def run():
-            try:
-                for key in TOOL_KEYS:
-                    self.s[key] = tl.resolve(self.s.get(key, ""), key)
-            finally:
-                self._detecting = False
-                self._problems_at = 0.0
-
-        threading.Thread(target=run, daemon=True).start()
+        """Find missing tools. Runs on the UI thread (a fraction of a second): no Python threads inside
+        LichtFeld. A saved or browsed path is kept while the file still exists."""
+        for key in TOOL_KEYS:
+            self.s[key] = tl.resolve(self.s.get(key, ""), key)
+        self._problems_at = 0.0
 
     def _tool_paths(self) -> dict[str, str]:
         return {k: self.s.get(k, "") for k in TOOL_KEYS}
@@ -185,18 +176,10 @@ class MainPanel(lf.ui.Panel):
             self._problems_at = 0.0
 
     def _install(self, key: str):
-        """Download + unzip a tool on the worker thread, then use it. Progress and links go to the log."""
-        def job(r):
-            self._set(f"Installing {inst.SOURCES[key].name}", 0.0)
-            path = inst.install(key, self.log, lambda f: self._set(progress=f), lambda: r.cancelled)
-            self.s[key] = path
-            self._colmap_probe = ("", None)
-            self._problems_at = 0.0
-            self._save()
+        """Download + unzip a tool in the worker process; the path is set when it finishes."""
+        self._start("install", key=key, extra_logs=[str(inst.TOOLS_DIR / "install.log")])
 
-        self._start(job)
-
-    # ---- helpers -------------------------------------------------------------------------
+    # ---- running jobs ------------------------------------------------------------------------
     def log(self, msg: str):
         with self._lock:
             self._log.append(msg)
@@ -207,52 +190,107 @@ class MainPanel(lf.ui.Panel):
 
     def _set(self, status=None, progress=None):
         if status is not None:
-            self._status = status
-            if self._eta and self._eta.finished_at is None:
+            if status != self._status and self._eta and self._eta.finished_at is None:
                 self._eta.set_step(status)
+            self._status = status
         if progress is not None:
             self._progress = progress
 
-    def _start(self, fn):
+    def _start(self, job: str, **extra):
+        """Run a job (prepare / check / prune / install) in a separate Python process, as SplatReady does,
+        so nothing heavy runs inside LichtFeld. Its log is also written to a file as it goes."""
         if self._busy:
             return
-        self._busy = True
-        self._runner = pl.Runner(self.log)
+        python = jp.find_python()
+        if not python:
+            self.log("ERROR: no Python found to run the job in (expected the plugin's .venv). Reinstall the "
+                     "plugin from the Plugin Marketplace so LichtFeld recreates it.")
+            self._set("Failed: no Python for the worker process")
+            return
+        spec = {"job": job, "settings": dict(self.s), "dataset": str(self._dataset) if self._dataset else None,
+                **extra}
+        if job == "prepare" and self.s.get("output"):
+            spec.setdefault("extra_logs", [str(Path(self.s["output"]) / "splatrail_prep_run.log")])
         self._eta = eta.Eta()
+        self._set("Starting", 0.0)
+        self.log(f"--- {job} started {time.strftime('%H:%M:%S')}; log file: {jp.JOB_DIR / 'log.txt'}"
+                 + "".join(f", {x}" for x in spec.get("extra_logs", [])))
+        try:
+            self._job = jp.JobProcess(python, spec)
+        except Exception as e:
+            self.log(f"ERROR: could not start the worker process: {e}")
+            self._set(f"Failed: {e}")
+            return
+        self._job_kind, self._job_key = job, extra.get("key", "")
+        self._busy = True
 
-        def run():
+    def _cancel(self):
+        if self._job:
+            self._job.cancel()
+            self._set("Cancelling...")
+
+    def _poll_job(self):
+        """Called from draw(): copy new log lines and progress from the worker's files."""
+        job = self._job
+        if not job:
+            return
+        pr = job.progress()  # status before lines: a new step's lines come after its status
+        if pr:
+            self._set(pr[1], pr[0])
+        for line in job.new_lines():
+            self.log(line)
+        if not job.done():
+            return
+        for line in job.new_lines():
+            self.log(line)
+        r = job.result or {}
+        self._job = None
+        self._busy = False
+        if self._eta:
+            self._eta.finish()
+        if r.get("error") and not r.get("ok") and "worker process stopped" in r.get("status", ""):
+            self.log("Worker crash output: " + r["error"])
+        self._set(r.get("status") or "Failed", 1.0 if r.get("ok") else None)
+        if not r.get("ok"):
+            return
+        if self._job_kind == "install":
+            self.s[self._job_key] = r["tool_path"]
+            self._colmap_probe = ("", None)
+            self._problems_at = 0.0
+            self._save()
+            return
+        if self._job_kind == "prepare" and self.s.get("source_kind") == OSV360 and not self.s.get("align360"):
+            self._info, self._scores, self._dataset = None, [], None
+            return
+        if r.get("dataset"):
+            if self.s["source_kind"] != DATASET:
+                self._dataset = Path(r["dataset"])
             try:
-                fn(self._runner)
-                self._set("Done", 1.0)
-            except pl.Cancelled:
-                self._set("Cancelled")
+                self._info = cm.inspect_dataset(Path(r["dataset"]))
             except Exception as e:
-                self.log(f"ERROR: {e}")
-                self._set(f"Failed: {e}")
-            finally:
-                self._eta.finish()
-                self._busy = False
-
-        threading.Thread(target=run, daemon=True).start()
+                self.log(f"ERROR: reading the dataset failed: {e}")
+                self._info = None
+        self._scores = [q.ImageScore(**x) for x in r.get("scores", [])]
 
     def _dataset_root(self) -> Path | None:
-        if self.s["source_kind"] == 0 and self.s["source"]:
+        if self.s["source_kind"] == DATASET and self.s["source"]:
             return Path(self.s["source"])
         return self._dataset
 
     def _probe_colmap(self):
-        """Ask colmap.exe its version in the background, so the panel can say whether GLOMAP is built in."""
+        """Ask colmap.exe its version (in its own process, polled here) to show whether GLOMAP is built in."""
         path = self.s["colmap"]
-        if path == self._colmap_probe[0]:
+        if path != self._colmap_probe[0]:
+            self._colmap_probe = (path, None)
+            self._probe_proc = jp.colmap_probe_start(path) if tl.is_usable(path) else None
+            if self._probe_proc is None:
+                self._colmap_probe = (path, pl.ColmapInfo())
             return
-        self._colmap_probe = (path, None)
-
-        def run():
-            info = pl.colmap_info(path)
-            if self._colmap_probe[0] == path:
-                self._colmap_probe = (path, info)
-
-        threading.Thread(target=run, daemon=True).start()
+        if self._colmap_probe[1] is None and self._probe_proc is not None:
+            out = jp.colmap_probe_poll(self._probe_proc)
+            if out is not None:
+                self._colmap_probe = (path, pl.parse_colmap_help(out))
+                self._probe_proc = None
 
     def _matcher(self, video: bool) -> str:
         m = self.s["matching"]
@@ -261,123 +299,6 @@ class MainPanel(lf.ui.Panel):
         if m == 2:
             return "exhaustive"
         return "sequential" if video else "exhaustive"
-
-    def _align(self, r, images: Path, out: Path, *, video: bool, p0: float, p1: float, **kw) -> Path:
-        """Run the chosen alignment method. Output is always <out>/colmap/undistorted/{images,sparse/0}."""
-        s = self.s
-        n_img = len(cm.list_images(images))
-        if n_img < 20:
-            raise RuntimeError(f"Only {n_img} images, too few to align.")
-        step = lambda j, t, label: self._set(label, p0 + (p1 - p0) * j / t)
-        if s["method"] == REALITYSCAN:
-            if kw.get("masks"):
-                self.log("Note: RealityScan headless is not given the masks; they are only used by COLMAP/GLOMAP.")
-            return pl.align_realityscan(r, s["realityscan"], images, out / "colmap", on_step=step)
-        if not s["colmap"]:
-            raise RuntimeError("COLMAP not found. Get the CUDA build from github.com/colmap/colmap/releases and pick "
-                               "bin\\colmap.exe under Advanced > Tool paths. GLOMAP also runs through COLMAP 4.0+.")
-        method = "glomap" if s["method"] == GLOMAP else "colmap"
-        return pl.align_colmap(r, s["colmap"], images, out / "colmap", matcher=self._matcher(video),
-                               method=method, glomap=s["glomap"], loop_detection=s["loop_detection"],
-                               on_step=step, **kw)
-
-    # ---- jobs (worker threads) -----------------------------------------------------------
-    def _job_check(self, r):
-        root = self._dataset_root()
-        self._set("Inspecting dataset", 0.05)
-        self._info = cm.inspect_dataset(root)
-        self._scores = []
-        if self._info.images_dir and self._info.image_files:
-            self._set("Scoring sharpness", 0.1)
-            names = self._info.registered or self._info.image_files
-            names = [Path(n).name if (self._info.images_dir / Path(n).name).exists() else n for n in names]
-            self._scores = q.score_images(self._info.images_dir, names,
-                                          lambda f: self._set(progress=0.1 + 0.9 * f),
-                                          self.s["threshold"])
-        self.log(q.summarise(self._scores))
-
-    def _job_prune(self, r):
-        names = [x.name for x in self._scores if x.flagged]
-        n = cm.prune_images(self._dataset_root(), names)
-        self.log(f"Removed {n} images from the model; files moved to images_rejected/. images.txt.bak kept.")
-        self._job_check(r)
-
-    def _view_spec(self) -> osv.ViewSpec:
-        s = self.s
-        return osv.ViewSpec(views=int(s["views"]), fov=float(s["view_fov"]), pitch=float(s["view_pitch"]),
-                            size=int(s["view_size"]), drop=s["drop_views"])
-
-    def _job_360(self, r, out: Path):
-        """.osv -> OpenOSV equirect .mp4 (skipped for equirect video) -> pinhole views (+ masks) -> COLMAP -> check."""
-        s = self.s
-        if not s["ffmpeg"]:
-            raise RuntimeError("FFmpeg not found. Run: winget install Gyan.FFmpeg, or pick ffmpeg.exe under Advanced > Tool paths.")
-        clips = osv.inputs_360(Path(s["source"]))
-        if not clips:
-            raise RuntimeError("No .osv or video files in that folder.")
-        if any(osv.is_osv(c) for c in clips):
-            osv.check_osvtool(s["osvtool"])
-        spec = self._view_spec()
-        keep = spec.kept()
-        views = out / "views"
-        images, masks = views / "images", views / "masks"
-        for d in (images, masks):  # regenerated every run so old settings don't mix in
-            if d.exists():
-                shutil.rmtree(d)
-        n = len(clips)
-        for i, clip in enumerate(clips):
-            video = clip
-            if osv.is_osv(clip):
-                self._set(f"Stitching {clip.name} with OpenOSV ({i + 1}/{n})", 0.02 + 0.4 * i / n)
-                video = osv.stitch_osv(r, s["osvtool"], s["ffmpeg"], clip, out / "stitched" / f"{clip.stem}_360.mp4",
-                                       stab=osv.STAB_MODES[s["osv_stab"]], extra_args=s["osv_extra"])
-            self._set(f"Cutting views from {video.name} ({i + 1}/{n})", 0.02 + 0.4 * (i + 0.7) / n)
-            prefix = f"{clip.stem}_" if n > 1 else ""
-            k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, s["fps"], spec)
-            self.log(f"{clip.name}: {k} images ({len(keep)} views per frame)")
-        if s["max_frames"]:
-            pl.cap_frames(images, int(s["max_frames"]), self.log)
-        if s["mask"]:
-            self._set("Writing operator masks", 0.43)
-            m = osv.write_masks(r, s["ffmpeg"], images, masks, spec, operator_yaw=s["op_yaw"],
-                                operator_width=s["op_width"], nadir_deg=s["nadir"])
-            self.log(f"{m} masks written (white = keep) to {masks}")
-        if not s["align360"]:
-            self._info, self._scores, self._dataset = None, [], None
-            self.log(f"Images ready: {images}" + (f" (masks: {masks})" if s["mask"] else ""))
-            self.log("Align them yourself, export COLMAP text, then check it with the Already aligned dataset mode.")
-            return
-        f = spec.focal()
-        self._dataset = self._align(
-            r, images, out, video=True, p0=0.45, p1=0.95, fisheye=False, single_camera=True,
-            pinhole_params=(f, f, spec.size / 2, spec.size / 2),
-            masks=masks if s["mask"] else None, seq_overlap=5 * len(keep))
-        self._job_check(r)
-
-    def _job_prepare(self, r):
-        """Frames (if video) -> COLMAP (if not aligned) -> check."""
-        out = Path(self.s["output"])
-        kind = self.s["source_kind"]
-        if not self.s["output"]:
-            raise RuntimeError("Set an output folder.")
-        if kind == OSV360:
-            return self._job_360(r, out)
-        images = Path(self.s["source"])
-        if kind == 1:
-            if not self.s["ffmpeg"]:
-                raise RuntimeError("FFmpeg not found. Run: winget install Gyan.FFmpeg, or pick ffmpeg.exe under Advanced > Tool paths.")
-            self._set("Extracting frames", 0.02)
-            images = out / "frames"
-            if images.exists():  # old frames from a run at another fps must not mix in
-                shutil.rmtree(images)
-            n = pl.extract_frames(r, self.s["ffmpeg"], Path(self.s["source"]), images, self.s["fps"])
-            self.log(f"{n} frames extracted")
-            if self.s["max_frames"]:
-                pl.cap_frames(images, int(self.s["max_frames"]), self.log)
-        if kind in (1, 2):
-            self._dataset = self._align(r, images, out, video=kind == 1, p0=0.1, p1=0.95,
-                                        fisheye=self.s["fisheye"], single_camera=self.s["single_camera"])
-        self._job_check(r)
 
     def _import(self):
         root = self._dataset_root()
@@ -389,6 +310,7 @@ class MainPanel(lf.ui.Panel):
 
     # ---- UI: main flow ----------------------------------------------------------------------
     def draw(self, ui):
+        self._poll_job()
         s = self.s
         busy = self._busy
         scale = ui.get_dpi_scale()
@@ -443,13 +365,13 @@ class MainPanel(lf.ui.Panel):
             ui.begin_disabled()
             ui.button("Running...##sp_run", (-1, 32 * scale))
             ui.end_disabled()
-            if ui.button_styled("Cancel##sp_cancel", "error", (-1, 0)) and self._runner:
-                self._runner.cancel()
+            if ui.button_styled("Cancel##sp_cancel", "error", (-1, 0)):
+                self._cancel()
         else:
             label = "Check Dataset" if kind == DATASET else "Run Pipeline"
             if ui.button_styled(f"{label}##sp_run", "primary", (-1, 32 * scale)):
                 self._save()
-                self._start(self._job_check if kind == DATASET else self._job_prepare)
+                self._start("check" if kind == DATASET else "prepare")
         if busy or self._status != "Idle":
             ui.progress_bar(self._progress, self._status)
             if self._eta:
@@ -625,7 +547,7 @@ class MainPanel(lf.ui.Panel):
                         ui.text_colored(f"{x.name}: {x.reason}", AMBER)
                 ui.begin_disabled(busy or info.binary_model)
                 if ui.button_styled(f"Remove {len(flagged)} flagged from dataset", "warning"):
-                    self._start(self._job_prune)
+                    self._start("prune")
                 ui.end_disabled()
                 ui.text_disabled("Edits images.txt (backup kept) and moves files to images_rejected/.")
             else:

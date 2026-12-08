@@ -52,6 +52,25 @@ and masks*, *Alignment settings* (matching, loop detection, camera model), *Qual
 sensitivity) and *Tool paths* (a row per tool with its path, **Browse**, and **Install** when it is
 missing, plus **Detect again**). The defaults are fine to start with.
 
+### Where the work runs, and log files
+
+Run Pipeline, Check, Remove flagged and Install run in a **separate Python process** (the plugin's own
+`.venv` Python that LichtFeld creates to install Pillow), the way SplatReady runs its pipeline. Nothing
+heavy runs inside LichtFeld Studio, so a crash or hang in a tool can't take LichtFeld down. The panel
+reads the worker's files a few times a second for the log, progress and result. **Cancel** asks the
+worker to stop the running tool, and after 10 s kills the worker and its tool.
+
+Every log line is flushed to disk as it is written, so even a hard crash leaves the last step behind:
+
+- `%USERPROFILE%\.lichtfeld\splatrail_prep_job\log.txt`: the current or last job (plus `crash.txt`
+  if the worker process itself crashed)
+- `<output folder>\splatrail_prep_run.log`: every pipeline run for that output, appended
+- `%USERPROFILE%\.lichtfeld\splatrail_prep_tools\install.log`: every Install
+
+LichtFeld Studio itself only writes a log file when started with `--log-file <path>`, for example
+`LichtFeld-Studio.exe --log-file C:\temp\lichtfeld.log`. Newer versions also write
+`%USERPROFILE%\.lichtfeld\logs\lichtfeld-studio-crash-*.log` when they crash.
+
 ### Time estimate
 
 While a run is going, under the progress bar: the step, the time elapsed, and where the tool prints a
@@ -205,6 +224,7 @@ python tests/test_align.py    # colmap, glomap and RealityScan are faked
 python tests/test_panel.py    # the panel with a fake lichtfeld module, tool detection, dialogs
 python tests/test_installer.py  # asset picking, download, unzip (no network)
 python tests/test_eta.py      # time-left estimate from COLMAP / osvtool progress lines
+# test_panel.py also runs real worker processes: a check job, a cancelled align, a killed worker
 ```
 
 `test_panel.py` checks the panel's logic (which widgets each mode draws and in what order, that the

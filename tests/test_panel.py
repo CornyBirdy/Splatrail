@@ -9,12 +9,14 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
 from core import dialogs, tools as tl  # noqa: E402
 
 
@@ -79,6 +81,7 @@ class PanelTest(unittest.TestCase):
         self.mp = importlib.import_module("splatrail_prep.panels.main_panel")
         self.mp.SETTINGS = self.d / "settings.json"
         self.mp.tl.detect = lambda key, **kw: ""  # don't search this machine
+        self.mp.jp.JOB_DIR = self.d / "job"
         self.mp.dialogs.browse_file = lambda title, f="", start="": self.dialog.get("file", "")
 
     def tearDown(self):
@@ -86,13 +89,19 @@ class PanelTest(unittest.TestCase):
         sys.modules.pop("lichtfeld", None)
         self.tmp.cleanup()
 
-    def panel(self, **settings):
+    def panel(self, real_jobs=False, **settings):
         self.mp.SETTINGS.write_text(json.dumps(settings))
         p = self.mp.MainPanel()
-        while p._detecting:
-            pass
-        p._start = lambda fn: setattr(p, "started", fn.__name__)
+        if not real_jobs:
+            p._start = lambda job, **kw: setattr(p, "started", job)
         return p
+
+    def run_until_done(self, p, timeout=60):
+        t0 = time.monotonic()
+        while p._busy and time.monotonic() - t0 < timeout:
+            p.draw(FakeUI())
+            time.sleep(0.05)
+        self.assertFalse(p._busy, "job did not finish")
 
     def test_main_flow_order_and_advanced_collapsed(self):
         p = self.panel()
@@ -161,7 +170,7 @@ class PanelTest(unittest.TestCase):
     def test_run_starts_right_job_and_saves(self):
         p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d / "out"))
         p.draw(FakeUI(press={"sp_run"}))
-        self.assertEqual(p.started, "_job_prepare")
+        self.assertEqual(p.started, "prepare")
         saved = json.loads(self.mp.SETTINGS.read_text())
         self.assertEqual(saved["source_kind"], tl.PHOTOS)
 
@@ -183,21 +192,82 @@ class PanelTest(unittest.TestCase):
         self.assertIn("Install##sp_inst_colmap", ui.labels())
         self.assertNotIn("Install##sp_inst_realityscan", ui.labels())
 
-    def test_install_job_sets_path(self):
+    def test_install_result_sets_path(self):
         p = self.panel(source_kind=tl.PHOTOS)
-        jobs = []
-        p._start = jobs.append
         exe = self.d / "tools" / "colmap.exe"
         exe.parent.mkdir()
         exe.write_text("")
-        self.mp.inst.install = lambda key, log, progress=None, cancelled=None: str(exe)
-        p._install("colmap")
-        jobs[0](types.SimpleNamespace(cancelled=False))
+        p._job = types.SimpleNamespace(new_lines=lambda: [], progress=lambda: (1.0, "Done"), done=lambda: True,
+                                       result={"ok": True, "status": "Done", "tool_path": str(exe)})
+        p._job_kind, p._job_key, p._busy = "install", "colmap", True
+        p.draw(FakeUI())
+        self.assertFalse(p._busy)
         self.assertEqual(p.s["colmap"], str(exe))
         self.assertEqual(json.loads(self.mp.SETTINGS.read_text())["colmap"], str(exe))
-        p = self.panel(source_kind=tl.DATASET, source=str(self.d))
+
+    def test_check_runs_in_worker_process(self):
+        from test_core import make_dataset
+        ds = self.d / "ds"
+        make_dataset(ds)
+        p = self.panel(real_jobs=True, source_kind=tl.DATASET, source=str(ds))
         p.draw(FakeUI(press={"sp_run"}))
-        self.assertEqual(p.started, "_job_check")
+        self.assertTrue(p._busy)
+        self.assertIsNotNone(p._job.proc.pid)  # a separate process, not a thread
+        self.run_until_done(p)
+        self.assertEqual(p._status, "Done", p._log)
+        self.assertTrue(p._info.ok)
+        self.assertEqual([x.name for x in p._scores if x.flagged], ["0003.jpg"])
+        self.assertTrue(any("1 of 40" in x or "flagged" in x.lower() or "sharp" in x.lower() for x in p._log), p._log)
+        self.assertIn("Import into LichtFeld##sp_import", self._labels(p))
+
+    def test_prepare_cancel_stops_tool_and_writes_run_log(self):
+        imgs = self.d / "photos"
+        imgs.mkdir()
+        fake = self.d / "colmap"
+        fake.write_text(f"#!{sys.executable}\nimport sys, time\n"
+                        "if sys.argv[1] == 'help':\n    print('COLMAP 3.9 (without CUDA)'); sys.exit(0)\n"
+                        "print('Processed file [1/30]', flush=True)\ntime.sleep(60)\n")
+        fake.chmod(0o755)
+        from PIL import Image
+        for i in range(25):
+            Image.new("RGB", (32, 32)).save(imgs / f"{i:03d}.jpg")
+        out = self.d / "out"
+        p = self.panel(real_jobs=True, source_kind=tl.PHOTOS, source=str(imgs), output=str(out),
+                       method=tl.COLMAP, colmap=str(fake))
+        p.draw(FakeUI(press={"sp_run"}))
+        t0 = time.monotonic()
+        while not any("Processed file" in x for x in p._log) and time.monotonic() - t0 < 30:
+            p.draw(FakeUI())
+            time.sleep(0.05)
+        self.assertEqual(p._eta.total, 30, p._log[-6:])  # the ETA follows the worker's log  # ETA follows the log
+        p.draw(FakeUI(press={"sp_cancel"}))
+        self.run_until_done(p, 30)
+        self.assertEqual(p._status, "Cancelled")
+        self.assertLess(time.monotonic() - t0, 25)
+        run_log = (out / "splatrail_prep_run.log").read_text()
+        self.assertIn("Processed file [1/30]", run_log)
+
+    def test_worker_killed_is_reported(self):
+        imgs = self.d / "photos"
+        imgs.mkdir()
+        fake = self.d / "colmap"
+        fake.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+        fake.chmod(0o755)
+        from PIL import Image
+        for i in range(25):
+            Image.new("RGB", (32, 32)).save(imgs / f"{i:03d}.jpg")
+        p = self.panel(real_jobs=True, source_kind=tl.PHOTOS, source=str(imgs), output=str(self.d / "o"),
+                       method=tl.COLMAP, colmap=str(fake))
+        p.draw(FakeUI(press={"sp_run"}))
+        time.sleep(1)
+        p._job.proc.kill()
+        self.run_until_done(p, 30)
+        self.assertTrue(p._status.startswith("Failed: the worker process stopped"), p._status)
+
+    def _labels(self, p):
+        ui = FakeUI()
+        p.draw(ui)
+        return ui.labels()
 
     def test_eta_shown_while_running(self):
         p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d))
