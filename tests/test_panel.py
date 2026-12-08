@@ -106,6 +106,23 @@ class PanelTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(p._busy, "job did not finish")
 
+    def test_log_is_plain_rows_no_child_box(self):
+        # A begin_child scroll box closed LichtFeld during jobs; the log must be plain, short text rows.
+        p = self.panel()
+        with p._lock:
+            p._log = [f"line {i} " + "x" * 500 for i in range(40)]
+            p._log_total = 40
+        ui = FakeUI()
+        p.draw(ui)
+        names = [n for n, a in ui.calls]
+        for bad in ("begin_child", "end_child", "set_scroll_here_y", "text_wrapped"):
+            self.assertNotIn(bad, names)
+        rows = [a[0] for n, a in ui.calls if n == "text_disabled" and a and str(a[0]).startswith("line ")]
+        self.assertEqual(len(rows), self.mp.LOG_ROWS)
+        self.assertTrue(rows[-1].startswith("line 39 "))
+        self.assertTrue(all(len(r) <= self.mp.LOG_LINE_MAX for r in rows))
+        self.assertTrue(any("full log in" in str(a[0]) for n, a in ui.calls if n == "text_disabled" and a))
+
     def test_main_flow_order_and_advanced_collapsed(self):
         p = self.panel()
         ui = FakeUI()

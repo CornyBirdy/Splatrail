@@ -103,6 +103,9 @@ def run(job_dir: Path) -> dict:
         result["status"] = "Cancelled" if runner.cancelled else f"Failed: {e}"
         result["error"] = str(e)
         out.log(f"ERROR: {e}")
+    except RuntimeError as e:  # raised on purpose with a plain-language message: no traceback needed
+        result["status"], result["error"] = f"Failed: {e}", str(e)
+        out.log(f"ERROR: {e}")
     except Exception as e:
         result["status"], result["error"] = f"Failed: {e}", str(e)
         out.log(f"ERROR: {e}")

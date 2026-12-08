@@ -51,6 +51,8 @@ DEFAULTS = {"source_kind": OSV360, "source": "", "output": "", "fps": 2.0, "colm
 
 
 PANEL_LOG = Path.home() / ".lichtfeld" / "splatrail_prep_panel.log"
+LOG_ROWS = 12          # rows of log shown in the panel
+LOG_LINE_MAX = 200     # characters per row; ffmpeg command lines are far longer
 
 
 def trace(msg: str):
@@ -95,7 +97,6 @@ class MainPanel(lf.ui.Panel):
         self._lock = threading.Lock()
         self._log: list[str] = []
         self._log_total = 0  # lines ever logged, to scroll the log box only when something new arrives
-        self._log_seen = 0
         self._status, self._progress, self._busy = "Idle", 0.0, False
         self._info: cm.DatasetInfo | None = None
         self._scores: list[q.ImageScore] = []
@@ -488,16 +489,15 @@ class MainPanel(lf.ui.Panel):
         # Log, right under Run
         if ui.collapsing_header("Log##sp_log", default_open=True):
             with self._lock:
-                lines = self._log[-100:]
+                lines = self._log[-LOG_ROWS:]
                 total = self._log_total
             if lines:
-                ui.begin_child("sp_log_scroll", (0, 200 * scale), border=True)
+                # Plain text rows only. A scrolling child box (begin_child) here closed LichtFeld while a
+                # job ran: its cached slots go stale when the rows above it change. Full log: log.txt.
                 for line in lines:
-                    ui.text_wrapped(line)
-                if total != self._log_seen:  # follow new output, but let the user scroll back otherwise
-                    ui.set_scroll_here_y(1.0)
-                    self._log_seen = total
-                ui.end_child()
+                    ui.text_disabled(line if len(line) <= LOG_LINE_MAX else line[:LOG_LINE_MAX - 3] + "...")
+                if total > len(lines):
+                    ui.text_disabled(f"(last {len(lines)} lines; full log in {jp.JOB_DIR / 'log.txt'})")
             else:
                 ui.text_disabled("No log output yet.")
 
