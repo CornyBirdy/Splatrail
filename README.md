@@ -1,192 +1,176 @@
-# Splatrail
+# Splatrail Prep: LichtFeld Studio plugin
 
-An Android app for capturing photo datasets for Gaussian splatting. As you walk around a
-subject, every photo it keeps stays pinned in the air where you took it, so you can see the
-trail of where you have been and where coverage is still missing.
+A [LichtFeld Studio](https://lichtfeld.studio) plugin that gets a dataset ready for training. It is
+modelled on [SplatReady](https://github.com/jacobvanbeets/SplatReady) (video to frames to COLMAP to
+import) and adds what the Splatrail workflow needs: a quality check, and direct support for
+Splatrail phone exports and RealityScan COLMAP exports.
 
-Kotlin, Jetpack Compose, ARCore, Camera2. Built for the Galaxy Z Fold 5, runs on any
-[ARCore-supported phone](https://developers.google.com/ar/devices). Everything stays on the
-device: no account, no cloud.
+## Install
 
-> **Status:** the project compiles, the unit tests pass, and the export maths is covered by
-> tests. It has **not yet been run on a physical phone**, so expect to shake out device-specific
-> camera behaviour on first use. See [Known limits](#known-limits) for where that is most likely.
+This branch holds only the plugin, laid out the way LichtFeld Studio's installer expects
+(`pyproject.toml` with `[tool.lichtfeld]` at the root). The Android capture app lives on the
+`splatrail4android` branch.
+
+**From inside LichtFeld Studio:** open the Plugin Marketplace, paste this into
+*GitHub URL or shorthand*, and press **Install Plugin**:
+
+```
+https://github.com/CornyBirdy/Splatrail/tree/splatrail4lichtfeld
+```
+
+`github:CornyBirdy/Splatrail@splatrail4lichtfeld` does the same. The branch has to be named,
+because the repository's default branch is the Android app.
+
+While the repository is private, tick **Install as git checkout** first (needs Git for Windows).
+The normal install downloads an archive from the GitHub API without signing in, which a private
+repository refuses; a git checkout uses your own Git sign-in instead.
+
+**By hand:** copy this branch's files (everything except `tests/`) into
+`%USERPROFILE%\.lichtfeld\plugins\splatrail_prep\` and restart LichtFeld Studio.
+
+A **Splatrail Prep** tab appears next to the other main tabs. LichtFeld installs the one
+dependency (Pillow) on first load. Needs LichtFeld Studio 0.4.2 or newer.
+
+Tests: `python -m unittest discover -s tests` (needs Pillow).
 
 ## What it does
 
-**AR coverage view**
+Pick a source type, then use the buttons.
 
-- Keyframes are picked automatically: the camera has moved more than X cm or turned more than
-  Y degrees since the last one, the frame is sharp (variance of the Laplacian, judged against
-  recent frames), and ARCore is tracking.
-- Each keyframe becomes a small translucent frustum fixed in the world.
-  Green is good, yellow is marginal (soft, shot while moving fast, or too little overlap with
-  the previous frame), red is rejected (blurry, or tracking was lost there). A thin line joins
-  them in capture order.
-- **Coverage dome:** aim at the middle of your subject, set the centre, adjust the radius. A
-  dome of 62 cells appears around it. A cell fills when a usable keyframe was shot from that
-  direction while facing the subject: amber after one view, green after two. The nearest empty
-  cell pulses blue and the HUD says which way to go ("Move higher", "Circle left").
-  At 80% the dome pulses and the phone buzzes: good enough.
-- **Point cloud:** with the ARCore Depth API, a sparse coloured cloud of what has been seen
-  builds up as you record. Phones without depth fall back to ARCore's tracked feature points.
-- **HUD:** frame count, coverage, tracking state, "slow down", too dark, strong reflections,
-  drift risk.
-
-**Capture quality**
-
-- Stills are taken from a separate high-resolution Camera2 stream (4K class by default, or
-  sensor maximum), not from the AR preview. Each still is matched to the ARCore pose with the
-  same sensor timestamp.
-- Exposure, white balance and focus are locked when recording starts (toggle).
-- Intrinsics, pose (position and quaternion), exposure time and ISO are stored per frame.
-- **Scale reference:** aim at both ends of something of known length (a ruler, the edge of a
-  checkerboard), type in the real length, and the export is rescaled to true metres.
-- **Loop closure:** ARCore drifts on long walks. When the HUD warns about drift, go back to
-  where you started, tap *Loop*, line the live view up with the ghost of your first photo and
-  confirm. The measured gap is spread back along the trail.
-- If tracking is lost, keyframing pauses and resumes when it comes back. Nothing is discarded.
-
-**Review and export**
-
-- Review shows the camera poses in 3D (drag to orbit, pinch to zoom) beside the photos.
-  Tap cameras or thumbnails to select and delete bad frames, or select all marginal ones at once.
-- Export shares a zip through the Android share sheet, saves a zip, or writes loose files
-  into a folder you pick.
-
-## Build and install
-
-You need JDK 17 or newer and the Android SDK (platform 36). Android Studio provides both.
-
-**Android Studio:** open the folder, let Gradle sync, plug the phone in with USB debugging on,
-press Run.
-
-**Command line (Windows):**
-
-```bat
-gradlew.bat assembleDebug
-adb install -r app\build\outputs\apk\debug\app-debug.apk
-```
-
-**Command line (macOS / Linux):**
-
-```sh
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-If Gradle cannot find the SDK, create `local.properties` in the project root containing
-`sdk.dir=C:\\Users\\<you>\\AppData\\Local\\Android\\Sdk` (or your SDK path).
-
-**No toolchain at all:** every push builds the APK in GitHub Actions. Open the *Actions* tab,
-pick the latest *Build* run and download the `splatrail-debug-apk` artifact.
-
-Run the tests with `gradlew testDebugUnitTest`.
-
-The phone needs *Google Play Services for AR*; the app prompts to install or update it.
-
-## How to scan well
-
-1. **Light the scene evenly.** Soft, diffuse light. Avoid a single hard lamp, and avoid your
-   own shadow falling on the subject. Splatting bakes lighting in, so it must not change.
-2. **Aim at the subject, then press record.** That is the moment exposure, focus and white
-   balance lock. If the lock was taken on the wrong thing, stop and start again.
-3. **Set the subject centre first** (the *Subject* button). The dome is your map.
-4. **Move the phone, don't just turn it.** Splatting needs parallax. Orbit the subject at
-   three heights: low, level and high, with the camera always facing the centre.
-   Fill the dome band by band.
-5. **Go slowly.** If the HUD says slow down, you are getting motion blur. Rejected frames show
-   red; just pause there for a moment and a sharp one replaces it.
-6. **Keep 70 to 80% overlap** between neighbours. The defaults (10 cm / 8 degrees) do this for
-   tabletop objects at arm's length. For rooms raise the distance to 15 to 30 cm in Settings.
-   Yellow frames usually mean you jumped too far.
-7. **Aim for 100 to 300 frames** for a single object, more for a room.
-8. **Avoid what tracking and splatting both hate:** mirrors, glass, bare glossy surfaces,
-   blank walls, moving people, moving leaves. A patterned cloth under a plain object helps.
-9. **Finish where you started.** If you walked a long loop or tracking dropped out, close the
-   loop before stopping.
-10. **Keep the fold state fixed while recording.** Folding or unfolding mid-scan is handled,
-    but it is a jolt the tracker does not need.
-
-## Export format
-
-```
-<scan name>/
-  images/000001.jpg ...
-  sparse/0/cameras.txt       COLMAP text model, PINHOLE camera
-  sparse/0/images.txt        one pose per image, no 2D observations
-  sparse/0/points3D.txt      depth-sampled seed points (empty if none)
-  transforms.json            Nerfstudio / Instant-NGP
-  sparse_pc.ply              the same seed points, referenced by transforms.json
-  splatrail.json             capture metadata (scale, subject centre, lock state)
-```
-
-| Trainer | How to load |
+| Source type | What happens |
 | --- | --- |
-| Nerfstudio | `ns-train splatfacto --data <scan>` (reads `transforms.json`), or `ns-train splatfacto --data <scan> colmap --colmap-path sparse/0` |
-| gsplat | `python examples/simple_trainer.py default --data_dir <scan> --data_factor 1` |
-| Original 3DGS | `python train.py -s <scan>` |
-| Postshot | Import the folder; it picks up `images/` and the COLMAP model |
+| **Splatrail / COLMAP dataset** | Checks it (see below). Use this for Splatrail exports and for RealityScan aligned in RealityScan and exported as *COLMAP text*. |
+| **Video file or folder** | FFmpeg extracts frames at the fps you choose (capped at *Max frames*), the chosen method aligns them, then the check runs. |
+| **Folder of photos** | The chosen method aligns them, then the check runs. |
+| **360 video: Osmo 360 .osv or equirect .mp4** | `.osv` clips are stitched to equirect with [OpenOSV](https://github.com/Kemerd/OpenOSV), each frame is cut into flat views (with optional operator masks), COLMAP aligns them, then the check runs. See below. |
 
-Conventions, for anyone reading the files directly:
+**Check** covers: the `images/` folder and `sparse/0` model exist, every registered image is on disk,
+how many images got a pose, NaN poses, duplicate positions, several cameras, missing seed points,
+and per-image sharpness (variance of the Laplacian relative to the set's median) plus odd image sizes.
+**Remove flagged** drops blurry images from `images.txt` (backup `images.txt.bak`) and moves the files
+to `images_rejected/`. **Import into LichtFeld** loads the dataset for training.
 
-- World frame is ARCore's: metres, +Y up (gravity aligned), origin where the session started.
-- `transforms.json` holds camera-to-world matrices with OpenGL camera axes (+X right, +Y up,
-  -Z forward). This is what ARCore reports, so poses pass through unchanged.
-- COLMAP files hold world-to-camera with OpenCV axes (+Y down, +Z forward): the same pose with
-  Y and Z flipped, then inverted.
-- Images are saved in the sensor's native orientation (landscape) with no EXIF rotation, and
-  the poses match that. Shooting in portrait gives sideways JPEGs and a correctly upright
-  reconstruction.
-- Poses come from ARCore, not bundle adjustment. They are good, not perfect: **turn on camera
-  pose optimisation** in your trainer (Nerfstudio: `--pipeline.model.camera-optimizer.mode SO3xR3`;
-  gsplat: `--pose_opt`). Or use the poses as priors and let COLMAP / GLOMAP refine them.
+Settings (paths, fps, options) are remembered in `%USERPROFILE%\.lichtfeld\splatrail_prep.json`.
 
-## How it is put together
+## Alignment methods
+
+Pick one under **2. Align > Method**. All three write the same thing, `output\colmap\undistorted\`
+with `images\` and `sparse\0\` (COLMAP text), so the check and import work the same way.
+
+| Method | What runs |
+| --- | --- |
+| **GLOMAP** (default) | COLMAP SIFT features (on the GPU in the CUDA build), matching, then GLOMAP global SfM. |
+| **COLMAP** | The same features and matching, then COLMAP's classic incremental `mapper`. |
+| **RealityScan** | RealityScan headless, exactly as SplatReady does it (see below). |
+
+**GLOMAP** solves all camera rotations and positions at once instead of adding images one at a time,
+which is usually 10x or more faster than the classic mapper with similar quality. Standalone GLOMAP
+has been folded into COLMAP: since **COLMAP 4.0** it is the built-in `colmap global_mapper` command, and
+the old `glomap.exe` repository is deprecated. So the plugin does this:
+
+1. COLMAP 4.0 or newer (it asks `colmap help`): copies the database, runs `colmap view_graph_calibrator`
+   on the copy (COLMAP's docs recommend it when there are no good focal length priors, which is the case
+   for frames cut from video), then `colmap global_mapper`. No `glomap.exe` needed.
+2. Older COLMAP: runs `glomap mapper --database_path ... --image_path ... --output_path ...` if
+   **glomap.exe** is set or found (on `PATH`, `C:\glomap\bin`, `%USERPROFILE%\glomap\bin`, or a
+   `glomap-x64-windows-*` folder in Downloads).
+3. Neither: logs why and runs the classic mapper.
+
+If the global mapper fails or builds no model, the classic mapper runs on the same features and matches,
+so a failed GLOMAP run costs only the GLOMAP step.
+
+**Matching.** *Auto* uses sequential matching for video and 360 frames and exhaustive for a photo folder.
+Sequential matches each frame with its neighbours, which is far faster than exhaustive (every pair) on a
+long video. With *Loop detection* on (COLMAP 4.0+), it also matches frames that come back to a place
+seen earlier, using COLMAP's default vocabulary tree, which COLMAP downloads on first use. If that
+fails, matching reruns without loop detection.
+
+**Max frames** (video and 360, default 500, 0 = no cap) drops extra frames evenly after extraction, so a
+long clip at a high fps doesn't blow up the run. For 360, all views of one moment are kept or dropped
+together. It never touches a photo folder you point it at.
+
+For speed on a CPU-bound PC: GLOMAP + sequential matching + a frame cap is the fast path. Get the
+**CUDA** build of COLMAP 4.x from [github.com/colmap/colmap/releases](https://github.com/colmap/colmap/releases);
+the panel warns if your COLMAP has no GPU support.
+
+**RealityScan** follows SplatReady's `realityscan_processor.py`:
+`RealityScan.exe -headless -newScene -addFolder <images> -set appIncSubdirs=false -align -selectMaximalComponent -exportRegistration <undistorted\sparse\0\registration.txt> -exportUndistortedImages <undistorted\images> -save <colmap\realityscan_project.rsproj> -quit`,
+then the same fix-ups SplatReady does for RealityScan 2.0 and 2.1 output (moving nested
+`sparse\0\sparse\0\*.txt` up, removing stray images and `registration.txt`). Install RealityScan from the
+Epic Games Launcher; the panel looks in `C:\Program Files\Epic Games\RealityScan_2.1` and `_2.0`.
+One difference from SplatReady: the old `undistorted` folder is cleared first so reruns don't mix.
+Masks from the 360 path are not passed to RealityScan.
+
+## 360 video and Osmo 360 .osv
+
+Set **Type** to *360 video*, point **Input** at one `.osv` file or a folder of them (equirect `.mp4`
+exports from DJI Studio work too, and can be mixed in), pick an output folder, and press **Prepare**.
+
+1. **Stitch.** Each `.osv` goes through OpenOSV's command-line tool:
+   `osvtool render CLIP.OSV --all --mode equirect --color 709 --stab off --crf 16 --no-audio --out output\stitched\CLIP_360.mp4`.
+   That is the same engine as the OpenOSV Premiere/Resolve plug-ins, at the clip's native size.
+   A clip already stitched in `output\stitched` is reused, so changing later settings doesn't
+   re-stitch. Delete the file to force it. Anything in **Extra osvtool args** is added to the end
+   (for example `--codec libx265` if NVENC fails, or `--range 0-599` to try the first 10 seconds).
+2. **Cut flat views.** FFmpeg samples the equirect video at the fps you choose and writes
+   *Views per frame* square pinhole views around the horizon (default 6 at 90 degrees, 1600 px) to
+   `output\views\images`. Each frame gives several images, so 0.5-1.5 fps is plenty when walking.
+3. **Mask.** With *Mask operator and pole* on, `output\views\masks\<image>.jpg.png` hides the sector
+   behind the camera (*Operator yaw*, default 180) and everything more than 40 degrees below the horizon.
+   COLMAP ignores features there, and the masks are copied next to the aligned images, where
+   LichtFeld's loader finds them (turn masks on in the training settings to use them).
+4. **Align.** With GLOMAP or COLMAP, the exact pinhole intrinsics of the views are given and kept
+   fixed (`view_graph_calibrator` is skipped since the intrinsics are known). Use sequential matching
+   unless you have only a few hundred images. Untick *Align* to stop after step 3 and align
+   `output\views\images` yourself.
+
+Stabilisation is off by default so you and the pole stay in the same place in every frame, which is what
+the fixed masks assume. `horizon` levels the views and works too if you mask more generously.
+
+### Getting OpenOSV's osvtool
+
+Download the Windows release zip from [github.com/Kemerd/OpenOSV/releases](https://github.com/Kemerd/OpenOSV/releases)
+and unzip it somewhere permanent, such as `C:\OpenOSV`. The tool is `cli\osvtool.exe` inside it. The
+panel looks on `PATH`, in `C:\OpenOSV\cli`, and in `OpenOSV*` folders in Downloads and on the
+Desktop; otherwise set **osvtool.exe** yourself. It needs FFmpeg and the Visual C++ 2015-2022
+Redistributable (x64), which Premiere and Resolve already install. If it's missing, `.osv` runs stop
+with a message saying where to get it; equirect `.mp4` input still works.
+
+## Requirements for the align step
+
+- [COLMAP](https://colmap.github.io/) 4.0 or newer, CUDA build (`colmap.exe` on PATH or set in the panel).
+  This also gives you GLOMAP. Older COLMAP works with the classic mapper, or with a separate `glomap.exe`.
+- RealityScan, only for the RealityScan method
+- FFmpeg on PATH, for video and 360 (`winget install Gyan.FFmpeg`)
+- OpenOSV's `osvtool.exe`, for `.osv` only (see above)
+
+## Tests
+
+The core logic has no LichtFeld dependency and is tested with plain Python:
 
 ```
-app/src/main/java/com/splatrail/app/
-  ar/        ArCameraSession   ARCore session sharing a Camera2 device: still stream, locks
-             ArRenderer        GLES2: camera feed, frusta, dome, point cloud, loop ghost
-  capture/   CaptureEngine     per-frame logic on the GL thread; publishes HudState
-             KeyframeSelector  motion gating and blur grading
-             CoverageDome      viewing-direction cells, completion, where-to-go-next hint
-             LoopClosure       measure drift at the start point and distribute it
-             Intrinsics        rescales ARCore intrinsics to the still stream
-  export/    ColmapWriter, TransformsWriter, PlyWriter, SessionExporter
-  data/      Room entities and DAO, DataStore settings, files on disk
-  ui/        Home, Settings, Capture, Review, Export (Compose)
+pip install Pillow
+python tests/test_core.py
+python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are faked
+python tests/test_align.py    # colmap, glomap and RealityScan are faked
 ```
 
-Some decisions worth knowing about:
+## Not tested yet
 
-- **Why a shared camera.** Plain ARCore only hands out its preview-sized image and offers no
-  exposure lock. Splatrail opens the camera itself through ARCore's shared-camera mode, adds
-  a full-size YUV stream, and swaps in its own capture request to apply the locks.
-- **Anchors.** A keyframe's pose is stored relative to an ARCore anchor, so when ARCore
-  corrects its map the markers and the exported poses move with it. One anchor is shared by
-  every five consecutive keyframes rather than one each, because ARCore slows down with
-  hundreds of anchors and neighbours a few centimetres apart move together anyway.
-- **Intrinsics for stills.** ARCore reports intrinsics for its own image. The still stream is
-  a different centre crop of the same sensor, so they are rescaled from the two stream sizes
-  and the sensor's aspect ratio.
+Written against the LichtFeld plugin docs without being run inside LichtFeld Studio, so expect to fix
+small things on first load. Specifically unverified: the panel widgets (`path_input`, `combo`,
+`progress_bar`, interval refresh), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
+command line against your install, and the Splatrail phone export loading in this flow.
 
-## Known limits
+The alignment methods are untested against real tools. The GLOMAP path's commands and flags
+(`view_graph_calibrator`, `global_mapper`, `GlobalMapper.ba_refine_*`, `SequentialMatching.loop_detection`)
+are checked against the COLMAP 4.0.0 and 4.2.1 source, and the standalone `glomap mapper` flags against
+GLOMAP 1.2.0's source, but none has been run here, and the tests use fake executables. Whether
+`glomap.exe` 1.2.0 can read a database written by your COLMAP 3.x version is unverified. The RealityScan
+command is copied from SplatReady, not run.
 
-- **Not yet tested on hardware.** The shared-camera path is the part most likely to need
-  attention per device. The app falls back on its own where it can:
-  - if the camera refuses a full-resolution stream next to AR, or the stream delivers nothing,
-    it saves ARCore's own frames instead and tells you;
-  - if frames stop after the locks are applied, it restarts the camera unlocked;
-  - if the view stays black, turn on **Compatibility mode** in Settings (plain ARCore, no
-    locks, AR-resolution photos).
-- No lens distortion is exported (ARCore does not provide it). Phone main cameras are close
-  to pinhole after the ISP; let the trainer optimise intrinsics if edges look soft.
-- The Fold 5 has no depth sensor. ARCore's Depth API still works there (depth from motion),
-  but the cloud is coarser than a ToF phone's and needs some movement before it appears.
-- A scan cannot be resumed after leaving the capture screen: ARCore's world frame does not
-  survive, so new photos would not line up with old ones.
-- Loop closure spreads the error evenly along the path. It is a correction, not a full
-  pose-graph optimisation.
-- Scale reference is a two-point measurement on ARCore's depth or planes, so it is only as
-  good as those hit tests. Use a long reference (30 cm or more) on a textured surface.
+The 360 / `.osv` path is also untested on Windows and with a real `.osv`: the `osvtool render` command
+is taken from OpenOSV's README and source, not run; the view cutting and mask filters are tested with
+FFmpeg on synthetic video on Linux; the COLMAP options (PINHOLE intrinsics, `mask_path`, fixed focal) are
+checked against COLMAP's source but not run on real views. The default operator yaw assumes you hold
+the camera with a lens facing forward and stand behind it; adjust it if the mask is in the wrong place.
