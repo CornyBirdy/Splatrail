@@ -199,6 +199,20 @@ class PanelTest(unittest.TestCase):
         p.draw(FakeUI(press={"sp_run"}))
         self.assertEqual(p.started, "_job_check")
 
+    def test_eta_shown_while_running(self):
+        p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d))
+        p._eta = self.mp.eta.Eta()
+        p._busy = True
+        p._set("Extracting features", 0.2)
+        p.log("Processed file [5/100]")
+        ui = FakeUI()
+        p.draw(ui)
+        texts = [a[0] for n, a in ui.calls if n == "text_disabled"]
+        self.assertTrue(any(x.startswith("Elapsed 0:0") for x in texts), texts)
+        self.assertIn("5/100 images · estimating time left...", texts)
+        labels = ui.labels()
+        self.assertLess(labels.index("Running...##sp_run"), labels.index("5/100 images · estimating time left..."))
+
     def test_settings_autosave(self):
         p = self.panel()
         p._saved_at = 0

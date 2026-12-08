@@ -17,6 +17,7 @@ import lichtfeld as lf
 
 from ..core import colmap_model as cm
 from ..core import dialogs
+from ..core import eta
 from ..core import installer as inst
 from ..core import osv360 as osv
 from ..core import pipeline as pl
@@ -85,6 +86,7 @@ class MainPanel(lf.ui.Panel):
         self._problems: tuple[list[str], list[str]] = ([], [])
         self._problems_at = 0.0
         self._detecting = False
+        self._eta: eta.Eta | None = None
         self._detect_tools()
 
     # ---- settings and tools ------------------------------------------------------------------
@@ -200,10 +202,14 @@ class MainPanel(lf.ui.Panel):
             self._log.append(msg)
             self._log = self._log[-200:]
             self._log_total += 1
+        if self._eta:
+            self._eta.feed(msg)
 
     def _set(self, status=None, progress=None):
         if status is not None:
             self._status = status
+            if self._eta and self._eta.finished_at is None:
+                self._eta.set_step(status)
         if progress is not None:
             self._progress = progress
 
@@ -212,6 +218,7 @@ class MainPanel(lf.ui.Panel):
             return
         self._busy = True
         self._runner = pl.Runner(self.log)
+        self._eta = eta.Eta()
 
         def run():
             try:
@@ -223,6 +230,7 @@ class MainPanel(lf.ui.Panel):
                 self.log(f"ERROR: {e}")
                 self._set(f"Failed: {e}")
             finally:
+                self._eta.finish()
                 self._busy = False
 
         threading.Thread(target=run, daemon=True).start()
@@ -444,6 +452,9 @@ class MainPanel(lf.ui.Panel):
                 self._start(self._job_check if kind == DATASET else self._job_prepare)
         if busy or self._status != "Idle":
             ui.progress_bar(self._progress, self._status)
+            if self._eta:
+                for line in self._eta.lines():
+                    ui.text_disabled(line)
         if not busy and self._info and self._info.ok:
             if ui.button_styled("Import into LichtFeld##sp_import", "success", (-1, 28 * scale)):
                 self._import()

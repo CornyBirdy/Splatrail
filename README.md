@@ -52,6 +52,17 @@ and masks*, *Alignment settings* (matching, loop detection, camera model), *Qual
 sensitivity) and *Tool paths* (a row per tool with its path, **Browse**, and **Install** when it is
 missing, plus **Detect again**). The defaults are fine to start with.
 
+### Time estimate
+
+While a run is going, under the progress bar: the step, the time elapsed, and where the tool prints a
+counter, how far along it is and a rough time left *for that step*, e.g.
+`312/600 images · about 4 min left in this step (rough)`. Counters come from OpenOSV stitching (frames),
+COLMAP feature extraction (images), matching (images or blocks) and the classic mapper (registered
+images). FFmpeg frame cutting, GLOMAP's global mapper and RealityScan print no counter, so those show
+elapsed time (and GLOMAP's current phase) only. There is no estimate for the whole run: how long
+matching and reconstruction take depends on the images in ways nothing printed earlier can predict.
+When the run ends it shows how long it took.
+
 ### Installing tools
 
 **Install** downloads the official Windows zip and unzips it into
@@ -193,6 +204,7 @@ python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are fak
 python tests/test_align.py    # colmap, glomap and RealityScan are faked
 python tests/test_panel.py    # the panel with a fake lichtfeld module, tool detection, dialogs
 python tests/test_installer.py  # asset picking, download, unzip (no network)
+python tests/test_eta.py      # time-left estimate from COLMAP / osvtool progress lines
 ```
 
 `test_panel.py` checks the panel's logic (which widgets each mode draws and in what order, that the
