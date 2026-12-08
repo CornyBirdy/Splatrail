@@ -49,7 +49,7 @@ the left, control on the right, Browse buttons at the end of the row):
 
 If a tool the run needs is missing, one short line above Run says so. For COLMAP, OpenOSV and FFmpeg
 there is an **Install** button right under it (see *Installing tools* below). Everything else is under
-**Advanced**, in sections that start collapsed: *Frames* (fps, max frames), *360 stitching*, *Flat views
+**Advanced**, in sections that start collapsed: *Frames* (fps, max frames or max images), *360 stitching*, *Flat views
 and masks*, *Alignment settings* (matching, loop detection, camera model), *Quality check* (blur
 sensitivity) and *Tool paths* (a row per tool with its path, **Browse**, and **Install** when it is
 missing, plus **Detect again**). The defaults are fine to start with.
@@ -158,9 +158,10 @@ long video. With *Loop detection* on (COLMAP 4.0+), it also matches frames that 
 seen earlier, using COLMAP's default vocabulary tree, which COLMAP downloads on first use. If that
 fails, matching reruns without loop detection.
 
-**Max frames** (video and 360, default 500, 0 = no cap) drops extra frames evenly after extraction, so a
-long clip at a high fps doesn't blow up the run. For 360, all views of one moment are kept or dropped
-together. It never touches a photo folder you point it at.
+**Max frames** (normal video, default 500, 0 = no cap) drops extra frames evenly after extraction, so a
+long clip at a high fps doesn't blow up the run. 360 video has its own **Frames per second** (default 1)
+and **Max images** (default 2000), because every frame gives 12 images by default: whole frames are
+dropped evenly so all views of one moment stay together. Neither cap touches a photo folder you point it at.
 
 For speed on a CPU-bound PC: GLOMAP + sequential matching + a frame cap is the fast path. Get the
 **CUDA** build of COLMAP 4.x from [github.com/colmap/colmap/releases](https://github.com/colmap/colmap/releases);
@@ -189,11 +190,19 @@ Set **Mode** to *360 video*, press **File** for one `.osv` or **Folder** for a f
    A clip already stitched in `output\stitched` is reused, so changing later settings doesn't
    re-stitch. Delete the file to force it. Anything in **Extra osvtool args** is added to the end
    (for example `--codec libx265` if NVENC fails, or `--range 0-599` to try the first 10 seconds).
-2. **Cut flat views.** FFmpeg samples the equirect video at the fps you choose and writes
-   *Views per frame* square pinhole views around the horizon (default 6 at 90 degrees, 1600 px) to
-   `output\views\images`. Each frame gives several images, so 0.5-1.5 fps is plenty when walking.
+2. **Cut flat views.** FFmpeg samples the equirect video at the fps you choose and writes square
+   pinhole views (90 degrees, 1600 px) to `output\views\images`: *Views around* the horizon (default 6)
+   and, with *Also look up and down* on (default), *Views up* and *Views down* (3 each, 50 degrees above
+   and below the horizon). Views around only reach about 40 degrees up and down at the seams between
+   them, so without the extra rings the sky and the floor are never seen. The 6 + 3 + 3 layout was
+   checked by sampling the sphere: no gaps outside the masked areas, and every view shares at least
+   about 31% of its area with its nearest neighbour. The up and down rings point at yaw 0, 120 and -120,
+   so none faces the operator. Numbering: around from `_v0`, then up, then down (`_v9` is the first
+   down view). 12 views per frame doubles the images, so 360 defaults to 1 fps.
 3. **Mask.** With *Mask operator and pole* on, `output\views\masks\<image>.jpg.png` hides the sector
-   behind the camera (*Operator yaw*, default 180) and everything more than 40 degrees below the horizon.
+   behind the camera (*Operator yaw*, default 180) and everything more than *Mask below horizon* degrees
+   below the horizon (default 65, which keeps most of the floor; settings saved with the old default of
+   40 are moved to 65).
    COLMAP ignores features there, and the masks are copied next to the aligned images, where
    LichtFeld's loader finds them (turn masks on in the training settings to use them).
 4. **Align.** With GLOMAP or COLMAP, the exact pinhole intrinsics of the views are given and kept

@@ -47,7 +47,10 @@ DEFAULTS = {"source_kind": OSV360, "source": "", "output": "", "fps": 2.0, "colm
             # 360 / .osv
             "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
             "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
-            "nadir": 40.0, "align360": True}
+            "nadir": 65.0, "align360": True,
+            # 360 only: rings looking up (sky) and down (floor), own fps and an image cap (views x frames)
+            "views_updown": True, "up_views": 3, "up_pitch": 50.0, "down_views": 3, "down_pitch": 50.0,
+            "fps360": 1.0, "max_images360": 2000, "settings_version": 2}
 
 
 PANEL_LOG = Path.home() / ".lichtfeld" / "splatrail_prep_panel.log"
@@ -70,14 +73,22 @@ def trace(msg: str):
 
 def load_settings(path: Path | None = None) -> dict:
     s = dict(DEFAULTS)
+    saved = {}
     try:
-        s.update(json.loads((path or SETTINGS).read_text()))
+        saved = json.loads((path or SETTINGS).read_text())
+        s.update(saved)
     except Exception:
         pass
     if s.get("source_kind") not in tl.MODE_ORDER:
         s["source_kind"] = OSV360
     if s.get("method") not in (GLOMAP, COLMAP, REALITYSCAN):
         s["method"] = GLOMAP
+    if saved and int(saved.get("settings_version", 1) or 1) < 2:
+        # Up to 0.6.1 everything below 40 degrees was masked, which would black out the new floor views.
+        # Only the old default is moved; a value the user picked themselves is kept.
+        if float(s.get("nadir", 40.0)) == 40.0:
+            s["nadir"] = DEFAULTS["nadir"]
+        s["settings_version"] = 2
     return s
 
 
@@ -521,12 +532,18 @@ class MainPanel(lf.ui.Panel):
     def _draw_advanced(self, ui, kind):
         s = self.s
         if kind in (VIDEO, OSV360) and ui.collapsing_header("Frames##sp_frames"):
-            hi = 10.0 if kind == VIDEO else 5.0
-            _, s["fps"] = ui.slider_float("Frames per second", float(s["fps"]), 0.2, hi)
-            ui.text_disabled("Walking video: 1-3 fps. Fast drone: 0.5-1." if kind == VIDEO else
-                             "Each frame gives several views. Walking: 0.5-1.5 fps.")
-            _, s["max_frames"] = ui.slider_int("Max frames (0 = no cap)", int(s["max_frames"]), 0, 2000)
-            ui.text_disabled("Extra frames are dropped evenly after extraction. 300-600 is plenty for most scenes.")
+            if kind == VIDEO:
+                _, s["fps"] = ui.slider_float("Frames per second", float(s["fps"]), 0.2, 10.0)
+                ui.text_disabled("Walking video: 1-3 fps. Fast drone: 0.5-1.")
+                _, s["max_frames"] = ui.slider_int("Max frames (0 = no cap)", int(s["max_frames"]), 0, 2000)
+                ui.text_disabled("Extra frames are dropped evenly after extraction. 300-600 is plenty for most scenes.")
+            else:
+                _, s["fps360"] = ui.slider_float("Frames per second", float(s["fps360"]), 0.2, 5.0)
+                per = self._views_per_frame()
+                ui.text_disabled(f"Each frame gives {per} images. Walking: 0.5-1.5 fps "
+                                 f"(1 fps = {per * 60} images per minute of video).")
+                _, s["max_images360"] = ui.slider_int("Max images (0 = no cap)", int(s["max_images360"]), 0, 8000)
+                ui.text_disabled("Whole frames are dropped evenly to stay under this. 1000-2500 suits most scenes.")
 
         if kind == OSV360:
             if ui.collapsing_header("360 stitching (.osv only)##sp_stitch"):
@@ -553,19 +570,39 @@ class MainPanel(lf.ui.Panel):
         if ui.collapsing_header("Tool paths##sp_tools"):
             self._draw_tools(ui, kind)
 
+    def _views_per_frame(self) -> int:
+        s = self.s
+        n = int(s["views"])
+        if s.get("views_updown"):
+            n += int(s.get("up_views", 0)) + int(s.get("down_views", 0))
+        return n
+
     def _draw_views(self, ui):
         s = self.s
-        _, s["views"] = ui.slider_int("Views per frame", int(s["views"]), 3, 12)
+        _, s["views"] = ui.slider_int("Views around", int(s["views"]), 3, 12)
         _, s["view_fov"] = ui.slider_float("View FOV (deg)", float(s["view_fov"]), 60.0, 120.0)
         _, s["view_pitch"] = ui.slider_float("View pitch (deg)", float(s["view_pitch"]), -30.0, 30.0)
+        _, s["views_updown"] = ui.checkbox("Also look up and down (sky and floor)", s["views_updown"])
+        if s["views_updown"]:
+            _, s["up_views"] = ui.slider_int("Views up", int(s["up_views"]), 0, 6)
+            _, s["up_pitch"] = ui.slider_float("Up angle (deg)", float(s["up_pitch"]), 30.0, 90.0)
+            _, s["down_views"] = ui.slider_int("Views down", int(s["down_views"]), 0, 6)
+            _, s["down_pitch"] = ui.slider_float("Down angle (deg)", float(s["down_pitch"]), 30.0, 90.0)
+            ui.text_disabled("Views around only see about 40 degrees above and below the horizon. 3 up and "
+                             "3 down at 50 degrees cover the rest with overlap.")
+        per = self._views_per_frame()
+        ui.text_disabled(f"{per} views per frame." + (" More views per frame means longer alignment."
+                                                      if per > 8 else ""))
         _, s["view_size"] = ui.slider_int("View size (px)", int(s["view_size"]), 800, 2400)
         _, s["drop_views"] = ui.input_text("Skip views (e.g. 3)", s["drop_views"])
-        ui.text_disabled("View 0 looks at yaw 0, then evenly around. Skip the one that faces you if it's all you.")
+        ui.text_disabled("Numbering: views around from 0 (yaw 0), then up, then down. Skip one that is all you.")
         _, s["mask"] = ui.checkbox("Mask operator and pole", s["mask"])
         if s["mask"]:
             _, s["op_yaw"] = ui.slider_float("Operator yaw (deg)", float(s["op_yaw"]), -180.0, 180.0)
             _, s["op_width"] = ui.slider_float("Operator width (deg)", float(s["op_width"]), 20.0, 140.0)
-            _, s["nadir"] = ui.slider_float("Mask below horizon (deg)", float(s["nadir"]), 10.0, 80.0)
+            _, s["nadir"] = ui.slider_float("Mask below horizon (deg)", float(s["nadir"]), 10.0, 89.0)
+            ui.text_disabled("Blacks out everything this far below the horizon (the pole and your hand). "
+                             "65 keeps most of the floor; lower it if your hand or legs show up.")
         _, s["align360"] = ui.checkbox("Align after cutting views", s["align360"])
         ui.text_disabled("Untick to stop at images and masks, e.g. to align them in another tool.")
 

@@ -82,8 +82,13 @@ class Jobs:
 
     def _view_spec(self) -> osv.ViewSpec:
         s = self.s
+        updown = bool(s.get("views_updown", True))
         return osv.ViewSpec(views=int(s["views"]), fov=float(s["view_fov"]), pitch=float(s["view_pitch"]),
-                            size=int(s["view_size"]), drop=s["drop_views"])
+                            size=int(s["view_size"]), drop=s["drop_views"],
+                            up_views=int(s.get("up_views", 3)) if updown else 0,
+                            up_pitch=float(s.get("up_pitch", 50.0)),
+                            down_views=int(s.get("down_views", 3)) if updown else 0,
+                            down_pitch=float(s.get("down_pitch", 50.0)))
 
     def _job_360(self, r, out: Path):
         """.osv -> OpenOSV equirect .mp4 (skipped for equirect video) -> pinhole views (+ masks) -> COLMAP -> check."""
@@ -97,6 +102,10 @@ class Jobs:
             osv.check_osvtool(s["osvtool"])
         spec = self._view_spec()
         keep = spec.kept()
+        fps = float(s.get("fps360", s["fps"]))
+        if len(keep) > 8:
+            self.log(f"{len(keep)} views per frame ({spec.describe()}): alignment takes longer than with "
+                     "6 views. Lower the frames per second under Frames if it is too slow.")
         views = out / "views"
         images, masks = views / "images", views / "masks"
         for d in (images, masks):  # regenerated every run so old settings don't mix in
@@ -111,10 +120,11 @@ class Jobs:
                                        stab=osv.STAB_MODES[s["osv_stab"]], extra_args=s["osv_extra"])
             self._set(f"Cutting views from {video.name} ({i + 1}/{n})", 0.02 + 0.4 * (i + 0.7) / n)
             prefix = f"{clip.stem}_" if n > 1 else ""
-            k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, s["fps"], spec)
-            self.log(f"{clip.name}: {k} images ({len(keep)} views per frame)")
-        if s["max_frames"]:
-            pl.cap_frames(images, int(s["max_frames"]), self.log)
+            k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, fps, spec)
+            self.log(f"{clip.name}: {k} images ({len(keep)} views per frame: {spec.describe()})")
+        max_images = int(s.get("max_images360", 0) or 0)
+        if max_images:  # the 360 cap counts images; whole frames are dropped so views stay together
+            pl.cap_frames(images, max(1, max_images // len(keep)), self.log)
         if s["mask"]:
             self._set("Writing operator masks", 0.43)
             m = osv.write_masks(r, s["ffmpeg"], images, masks, spec, operator_yaw=s["op_yaw"],
