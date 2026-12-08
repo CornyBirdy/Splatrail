@@ -35,21 +35,39 @@ Tests: `python -m unittest discover -s tests` (needs Pillow).
 
 ## What it does
 
-The top of the panel is the whole normal workflow:
+The top of the panel is the whole normal workflow. Each row uses LichtFeld's usual layout (label on
+the left, control on the right, Browse buttons at the end of the row):
 
 1. **Mode**: what you are starting from (table below).
-2. **Input**: press **File** or **Folder** (or **Browse** for folder-only modes). The chosen path shows underneath.
-3. **Output folder**: press **Browse**.
+2. **Input**: press **File** or **Folder** (or **Browse** for folder-only modes), or paste a path into the box.
+3. **Output**: press **Browse**, or paste a path.
 4. **Alignment**: GLOMAP (default), COLMAP or RealityScan.
 5. **Run Pipeline** (or **Check Dataset** for an already aligned dataset). The log is right under it,
    then **Import into LichtFeld** once the dataset passes the check.
 
-If something needed is missing, one short line above Run says what (for example "COLMAP not found ...")
-and where to get it. Everything else is under **Advanced**, in sections that start collapsed:
-*Frames* (fps, max frames), *360 stitching*, *Flat views and masks*, *Alignment settings* (matching,
-loop detection, camera model), *Quality check* (blur sensitivity) and *Tool paths* (a Browse button for
-each of ffmpeg, osvtool, colmap, glomap and RealityScan, plus **Detect again**). The defaults are fine
-to start with.
+If a tool the run needs is missing, one short line above Run says so. For COLMAP, OpenOSV and FFmpeg
+there is an **Install** button right under it (see *Installing tools* below). Everything else is under
+**Advanced**, in sections that start collapsed: *Frames* (fps, max frames), *360 stitching*, *Flat views
+and masks*, *Alignment settings* (matching, loop detection, camera model), *Quality check* (blur
+sensitivity) and *Tool paths* (a row per tool with its path, **Browse**, and **Install** when it is
+missing, plus **Detect again**). The defaults are fine to start with.
+
+### Installing tools
+
+**Install** downloads the official Windows zip and unzips it into
+`%USERPROFILE%\.lichtfeld\splatrail_prep_tools\<tool>\`, then uses the exe from it. The log shows the file
+name, size and URL first, then progress. Nothing downloaded is run; for OpenOSV only `cli\osvtool.exe` is
+used, and its editor plug-in `Install.cmd` is left alone.
+
+| Tool | What is downloaded |
+| --- | --- |
+| COLMAP | `colmap-x64-windows-cuda.zip` from the latest [colmap/colmap release](https://github.com/colmap/colmap/releases/latest) (about 400 MB; 4.2.1 when written) |
+| OpenOSV | `OpenOSV-<version>-resolve-windows-x64.zip` from the latest [Kemerd/OpenOSV release](https://github.com/Kemerd/OpenOSV/releases/latest) (about 90 MB) |
+| FFmpeg | `ffmpeg-release-essentials.zip` from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) (the same builds winget installs, about 110 MB) |
+
+If anything fails (no network, GitHub rate limit, a renamed asset), the log says why and gives the
+download page to get it yourself. **Cancel** stops a download. RealityScan comes from the Epic Games
+Launcher and has no Install button.
 
 | Mode | What happens |
 | --- | --- |
@@ -174,6 +192,7 @@ python tests/test_core.py
 python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are faked
 python tests/test_align.py    # colmap, glomap and RealityScan are faked
 python tests/test_panel.py    # the panel with a fake lichtfeld module, tool detection, dialogs
+python tests/test_installer.py  # asset picking, download, unzip (no network)
 ```
 
 `test_panel.py` checks the panel's logic (which widgets each mode draws and in what order, that the
@@ -184,9 +203,9 @@ advanced sections start collapsed, Browse and Run, settings saving), not how it 
 Written against the LichtFeld plugin docs without being run inside LichtFeld Studio, so expect to fix
 small things on first load. Specifically unverified: how the panel looks and behaves in LichtFeld (the
 widget calls are copied from SplatReady's panel: `collapsing_header`, `button` with a size,
-`begin_child` log box, `open_folder_dialog`, `open_video_file_dialog` and its PowerShell file dialog for
+`begin_child` log box, `open_folder_dialog`, `input_text` + `same_line` + `small_button` rows, `open_video_file_dialog` and its PowerShell file dialog for
 `.exe` and `.osv`), whether `open_folder_dialog` accepts `start_dir` on your LichtFeld version (it
-falls back to title only), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
+falls back to title only), the Install downloads on a real Windows PC (asset picking is tested against the real asset names; the zips' inside layout is not checked, the exe is searched for after unzipping), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
 command line against your install, and the Splatrail phone export loading in this flow.
 
 The alignment methods are untested against real tools. The GLOMAP path's commands and flags

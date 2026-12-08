@@ -17,6 +17,7 @@ import lichtfeld as lf
 
 from ..core import colmap_model as cm
 from ..core import dialogs
+from ..core import installer as inst
 from ..core import osv360 as osv
 from ..core import pipeline as pl
 from ..core import quality as q
@@ -26,14 +27,13 @@ from ..core.tools import COLMAP, DATASET, GLOMAP, OSV360, PHOTOS, REALITYSCAN, V
 SETTINGS = Path.home() / ".lichtfeld" / "splatrail_prep.json"
 MATCHING = ["Auto (sequential for video, exhaustive for photos)", "Sequential (video frames)",
             "Exhaustive (any photos, slow)"]
-INPUT_LABEL = {
-    OSV360: "2. Input: one .osv / 360 .mp4, or a folder of them",
-    VIDEO: "2. Input: one video, or a folder of videos",
-    PHOTOS: "2. Input: folder of photos",
-    DATASET: "2. Input: dataset folder (with images and sparse\\0)",
+INPUT_HINT = {
+    OSV360: "Input: one .osv / 360 .mp4 (File), or a folder of them (Folder).",
+    VIDEO: "Input: one video (File), or a folder of videos (Folder).",
+    PHOTOS: "Input: a folder of photos.",
+    DATASET: "Input: a dataset folder with images and sparse\\0.",
 }
 TOOL_KEYS = ["ffmpeg", "osvtool", "colmap", "glomap", "realityscan"]
-PATH_COLOR = (1.0, 0.6, 0.2, 1.0)  # same orange SplatReady uses for chosen paths
 GREEN, AMBER, RED, GREY = (0.4, 0.85, 0.5, 1), (0.95, 0.75, 0.3, 1), (0.95, 0.4, 0.4, 1), (0.7, 0.7, 0.7, 1)
 COLORS = {"error": RED, "warn": AMBER, "info": GREY}
 DEFAULTS = {"source_kind": OSV360, "source": "", "output": "", "fps": 2.0, "colmap": "", "ffmpeg": "",
@@ -181,6 +181,18 @@ class MainPanel(lf.ui.Panel):
         if path:
             self.s[key] = path
             self._problems_at = 0.0
+
+    def _install(self, key: str):
+        """Download + unzip a tool on the worker thread, then use it. Progress and links go to the log."""
+        def job(r):
+            self._set(f"Installing {inst.SOURCES[key].name}", 0.0)
+            path = inst.install(key, self.log, lambda f: self._set(progress=f), lambda: r.cancelled)
+            self.s[key] = path
+            self._colmap_probe = ("", None)
+            self._problems_at = 0.0
+            self._save()
+
+        self._start(job)
 
     # ---- helpers -------------------------------------------------------------------------
     def log(self, msg: str):
@@ -368,58 +380,55 @@ class MainPanel(lf.ui.Panel):
         self.log(f"Importing {path}")
 
     # ---- UI: main flow ----------------------------------------------------------------------
-    @staticmethod
-    def _path_label(ui, path: str, placeholder: str = "Nothing selected"):
-        if path:
-            ui.text_colored(path, PATH_COLOR)
-        else:
-            ui.text_disabled(placeholder)
-
     def draw(self, ui):
         s = self.s
         busy = self._busy
         scale = ui.get_dpi_scale()
-        btn = (60 * scale, 0)
 
-        # 1. Mode
-        ui.label("1. Mode")
+        # Every main row uses LichtFeld's own setting-row layout: label in the left column, control
+        # filling the rest, Browse buttons at the right end (the same layout as its path_input).
         idx = tl.MODE_ORDER.index(s["source_kind"])
-        changed, idx = ui.combo("##sp_mode", idx, [tl.MODE_LABELS[k] for k in tl.MODE_ORDER])
+        changed, idx = ui.combo("Mode##sp_mode", idx, [tl.MODE_LABELS[k] for k in tl.MODE_ORDER])
         if changed:
             s["source_kind"] = tl.MODE_ORDER[idx]
             self._problems_at = 0.0
         kind = s["source_kind"]
 
-        # 2. Input
-        ui.label(INPUT_LABEL[kind])
+        changed, value = ui.input_text("Input##sp_in", s["source"])
+        if changed:
+            s["source"] = value.strip().strip('"')
+            self._problems_at = 0.0
         if kind in (OSV360, VIDEO):
-            if ui.button("File##sp_in_file", btn):
-                self._browse_input_file()
             ui.same_line()
-            if ui.button("Folder##sp_in_folder", btn):
-                self._browse_input_folder()
-        elif ui.button("Browse##sp_in_folder", btn):
+            if ui.small_button("File##sp_in_file"):
+                self._browse_input_file()
+        ui.same_line()
+        if ui.small_button(("Folder" if kind in (OSV360, VIDEO) else "Browse") + "##sp_in_folder"):
             self._browse_input_folder()
-        self._path_label(ui, s["source"])
 
         if kind != DATASET:
-            # 3. Output
-            ui.label("3. Output folder")
-            if ui.button("Browse##sp_out", btn):
+            changed, value = ui.input_text("Output##sp_out", s["output"])
+            if changed:
+                s["output"] = value.strip().strip('"')
+                self._problems_at = 0.0
+            ui.same_line()
+            if ui.small_button("Browse##sp_out_browse"):
                 self._browse_output()
-            self._path_label(ui, s["output"])
+            _, s["method"] = ui.combo("Alignment##sp_method", s["method"], tl.METHOD_LABELS)
+        ui.text_disabled(INPUT_HINT[kind])
+        if kind == OSV360 and not s["align360"]:
+            ui.text_disabled("Alignment is off: stops after cutting views (see Flat views and masks).")
 
-            # 4. Alignment
-            ui.label("4. Alignment")
-            _, s["method"] = ui.combo("##sp_method", s["method"], tl.METHOD_LABELS)
-            if kind == OSV360 and not s["align360"]:
-                ui.text_disabled("Off: stops after cutting views (see Flat views and masks).")
-
-        # 5. Run
+        # Run
         ui.spacing()
         todo, missing = self._run_problems()
-        for line in missing:
-            ui.text_colored(line, AMBER)
+        for key in missing:
+            ui.text_colored(tl.missing_text(key), AMBER)
+            if key in inst.SOURCES:
+                ui.begin_disabled(busy)
+                if ui.button(f"Install {tl.TOOLS[key].short}##sp_inst_run_{key}", (-1, 0)):
+                    self._install(key)
+                ui.end_disabled()
         for line in todo:
             ui.text_disabled(line)
         if busy:
@@ -462,11 +471,11 @@ class MainPanel(lf.ui.Panel):
         ui.spacing()
         ui.separator()
         ui.text_disabled("Advanced (the defaults are fine to start)")
-        self._draw_advanced(ui, kind, btn)
+        self._draw_advanced(ui, kind)
         self._autosave()
 
     # ---- UI: advanced sections -------------------------------------------------------------
-    def _draw_advanced(self, ui, kind, btn):
+    def _draw_advanced(self, ui, kind):
         s = self.s
         if kind in (VIDEO, OSV360) and ui.collapsing_header("Frames##sp_frames"):
             hi = 10.0 if kind == VIDEO else 5.0
@@ -499,7 +508,7 @@ class MainPanel(lf.ui.Panel):
             ui.text_disabled("Flags images sharper-than-this fraction of the median. Higher flags more.")
 
         if ui.collapsing_header("Tool paths##sp_tools"):
-            self._draw_tools(ui, kind, btn)
+            self._draw_tools(ui, kind)
 
     def _draw_views(self, ui):
         s = self.s
@@ -537,8 +546,9 @@ class MainPanel(lf.ui.Panel):
             _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
             _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
 
-    def _draw_tools(self, ui, kind, btn):
+    def _draw_tools(self, ui, kind):
         s = self.s
+        busy = self._busy
         if self._detecting:
             ui.text_disabled("Looking for tools...")
         need = set(tl.needed_tools(kind, s["method"], has_osv=kind == OSV360 and tl.input_has_osv(s["source"]),
@@ -549,28 +559,42 @@ class MainPanel(lf.ui.Panel):
             if key == "glomap" and (s["method"] != GLOMAP or (info and info.has_global_mapper)):
                 continue
             t = tl.TOOLS[key]
-            ui.label(t.label)
-            if ui.button(f"Browse##sp_tool_{key}", btn):
-                self._browse_tool(key)
             path = s.get(key, "")
-            if tl.is_usable(path):
-                ui.text_colored(path, PATH_COLOR)
+            ok = tl.is_usable(path)
+            changed, value = ui.input_text(f"{t.short}##sp_tool_{key}", path)
+            if changed:
+                s[key] = value.strip().strip('"')
+                self._problems_at = 0.0
+            ui.same_line()
+            if ui.small_button(f"Browse##sp_tool_{key}"):
+                self._browse_tool(key)
+            if not ok and key in inst.SOURCES:
+                ui.same_line()
+                ui.begin_disabled(busy)
+                if ui.small_button(f"Install##sp_inst_{key}"):
+                    self._install(key)
+                ui.end_disabled()
+            if ok:
                 if key == "colmap" and info:
                     if info.has_global_mapper:
                         ui.text_colored(f"{info.describe()}: GLOMAP built in, glomap.exe not needed.", GREEN)
                     elif info.gpu is False:
                         ui.text_colored(info.describe() + ". Use the CUDA build for GPU SIFT.", AMBER)
-            elif key in need and not self._detecting:
-                ui.text_colored(("Not found at " + path + ". " if path else "Not found. ") + t.install + ".", RED)
+            elif self._detecting:
+                pass
+            elif key in need:
+                ui.text_colored(f"{t.short} not found. {t.install}.", RED)
             else:
-                ui.text_disabled(("Not found. " if not self._detecting else "") + t.install + ".")
+                ui.text_disabled(f"{t.short} not found (not needed for this mode). {t.install}.")
         ui.spacing()
         ui.begin_disabled(self._detecting)
         if ui.button("Detect again##sp_detect", (-1, 0)):
             self._detect_tools()
         ui.end_disabled()
-        ui.text_disabled("Looks on PATH, in SplatReady's saved paths, and in Downloads, Desktop, C:\\ and "
-                         "Program Files. A path you pick with Browse is kept while the file exists.")
+        ui.text_disabled("Looks on PATH, in SplatReady's saved paths, in this plugin's own tools folder, and in "
+                         "Downloads, Desktop, C:\\ and Program Files. A path you pick is kept while the file "
+                         "exists. Install downloads the official Windows zip and unzips it into "
+                         + str(inst.TOOLS_DIR) + "; nothing downloaded is run.")
 
     def _draw_report(self, ui, busy):
         info = self._info

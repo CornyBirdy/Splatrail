@@ -21,8 +21,8 @@ from core import dialogs, tools as tl  # noqa: E402
 class FakeUI:
     """Records every widget call. Buttons in `press` return True once; headers open if `open_all`."""
 
-    def __init__(self, press=(), open_all=False):
-        self.calls, self.press, self.open_all = [], set(press), open_all
+    def __init__(self, press=(), open_all=False, typed=None):
+        self.calls, self.press, self.open_all, self.typed = [], set(press), open_all, dict(typed or {})
 
     def labels(self):
         return [a[0] for n, a in self.calls if a and isinstance(a[0], str)]
@@ -38,6 +38,8 @@ class FakeUI:
                 return False
             if name == "collapsing_header":
                 return self.open_all or kw.get("default_open", False) or (len(a) > 1 and a[1])
+            if name == "input_text" and a[0] in self.typed:
+                return True, self.typed.pop(a[0])
             if name in ("combo", "slider_float", "slider_int", "checkbox", "input_text"):
                 return False, a[1]
             if name == "get_dpi_scale":
@@ -97,11 +99,17 @@ class PanelTest(unittest.TestCase):
         ui = FakeUI()
         p.draw(ui)
         labels = ui.labels()
-        order = ["1. Mode", "##sp_mode", self.mp.INPUT_LABEL[tl.OSV360],
-                 "File##sp_in_file", "Folder##sp_in_folder", "3. Output folder", "Browse##sp_out",
-                 "4. Alignment", "##sp_method", "Run Pipeline##sp_run", "Log##sp_log"]
+        order = ["Mode##sp_mode", "Input##sp_in", "File##sp_in_file", "Folder##sp_in_folder", "Output##sp_out",
+                 "Browse##sp_out_browse", "Alignment##sp_method", "Run Pipeline##sp_run", "Log##sp_log"]
         pos = [labels.index(x) for x in order]
         self.assertEqual(pos, sorted(pos), labels)
+        # Dropdowns and path boxes carry their label, so LichtFeld puts it in the left column like every
+        # other setting row; Browse buttons sit on the same line, right after the path box.
+        calls = [(n, a[0] if a else None) for n, a in ui.calls]
+        self.assertIn(("combo", "Mode##sp_mode"), calls)
+        self.assertIn(("combo", "Alignment##sp_method"), calls)
+        i = calls.index(("input_text", "Output##sp_out"))
+        self.assertEqual(calls[i + 1:i + 3], [("same_line", None), ("small_button", "Browse##sp_out_browse")])
         # Advanced widgets are not drawn while their sections are collapsed.
         for hidden in ("Frames per second", "Views per frame", "Blur sensitivity", "Matching",
                        "Browse##sp_tool_colmap"):
@@ -119,9 +127,9 @@ class PanelTest(unittest.TestCase):
                 labels = ui.labels()
                 self.assertIn("Browse##sp_tool_ffmpeg", labels)
                 if kind == tl.DATASET:
-                    self.assertNotIn("Browse##sp_out", labels)
+                    self.assertNotIn("Output##sp_out", labels)
                     self.assertIn("Check Dataset##sp_run", labels)
-                    self.assertNotIn("##sp_method", labels)
+                    self.assertNotIn("Alignment##sp_method", labels)
                 if kind == tl.OSV360:
                     self.assertIn("Views per frame", labels)
                 if kind == tl.PHOTOS:
@@ -133,7 +141,7 @@ class PanelTest(unittest.TestCase):
         clip.write_bytes(b"x")
         self.dialog.update(file=str(clip), folder=str(self.d), video=str(self.d / "v.mp4"))
         p = self.panel(source_kind=tl.OSV360)
-        p.draw(FakeUI(press={"sp_in_file", "sp_out"}))
+        p.draw(FakeUI(press={"sp_in_file", "sp_out_browse"}))
         self.assertEqual(p.s["source"], str(clip))
         self.assertEqual(p.s["output"], str(self.d))
         p.s["source_kind"] = tl.VIDEO
@@ -156,6 +164,37 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(p.started, "_job_prepare")
         saved = json.loads(self.mp.SETTINGS.read_text())
         self.assertEqual(saved["source_kind"], tl.PHOTOS)
+
+    def test_typed_paths(self):
+        p = self.panel(source_kind=tl.OSV360)
+        p.draw(FakeUI(typed={"Input##sp_in": ' "D:\\clips\\a.osv" ', "Output##sp_out": "D:\\out"}))
+        self.assertEqual((p.s["source"], p.s["output"]), ("D:\\clips\\a.osv", "D:\\out"))
+
+    def test_install_button_for_missing_colmap(self):
+        p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d), method=tl.GLOMAP)
+        calls = []
+        p._install = calls.append
+        ui = FakeUI(press={"sp_inst_run_colmap"})
+        p.draw(ui)
+        self.assertEqual(calls, ["colmap"])
+        ui = FakeUI(press={"sp_inst_osvtool"}, open_all=True)
+        p.draw(ui)
+        self.assertEqual(calls, ["colmap", "osvtool"])
+        self.assertIn("Install##sp_inst_colmap", ui.labels())
+        self.assertNotIn("Install##sp_inst_realityscan", ui.labels())
+
+    def test_install_job_sets_path(self):
+        p = self.panel(source_kind=tl.PHOTOS)
+        jobs = []
+        p._start = jobs.append
+        exe = self.d / "tools" / "colmap.exe"
+        exe.parent.mkdir()
+        exe.write_text("")
+        self.mp.inst.install = lambda key, log, progress=None, cancelled=None: str(exe)
+        p._install("colmap")
+        jobs[0](types.SimpleNamespace(cancelled=False))
+        self.assertEqual(p.s["colmap"], str(exe))
+        self.assertEqual(json.loads(self.mp.SETTINGS.read_text())["colmap"], str(exe))
         p = self.panel(source_kind=tl.DATASET, source=str(self.d))
         p.draw(FakeUI(press={"sp_run"}))
         self.assertEqual(p.started, "_job_check")
@@ -258,8 +297,9 @@ class ToolsTest(unittest.TestCase):
         todo, missing = tl.run_problems({"source_kind": tl.OSV360, "source": str(self.d), "output": "x",
                                          "method": tl.GLOMAP}, {"ffmpeg": ff})
         self.assertEqual(todo, [])
-        self.assertEqual([m.split(" not found")[0] for m in missing], ["OpenOSV", "COLMAP"])
-        self.assertIn("github.com/Kemerd/OpenOSV", missing[0])
+        self.assertEqual(missing, ["osvtool", "colmap"])
+        self.assertIn("Install", tl.missing_text("colmap"))
+        self.assertIn("Epic Games", tl.missing_text("realityscan"))
         todo, missing = tl.run_problems({"source_kind": tl.DATASET, "source": str(self.d)}, {})
         self.assertEqual((todo, missing), ([], []))
 
