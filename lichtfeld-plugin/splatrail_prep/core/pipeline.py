@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -40,6 +42,7 @@ class Runner:
             line = line.rstrip()
             if line:
                 self.log(line)
+        self._proc.stdout.close()
         code = self._proc.wait()
         if self.cancelled:
             raise Cancelled()
@@ -72,6 +75,108 @@ def find_ffmpeg() -> str:
     return which("ffmpeg") or ""
 
 
+# Standalone GLOMAP (github.com/colmap/glomap) is deprecated: since COLMAP 4.0 it ships inside COLMAP as
+# `colmap global_mapper`. glomap.exe is only used when the COLMAP install is older than 4.0.
+GLOMAP_GUESSES = [
+    r"C:\glomap\bin\glomap.exe", r"C:\glomap\glomap.exe",
+    str(Path.home() / "glomap" / "bin" / "glomap.exe"),
+    str(Path.home() / "Downloads" / "glomap-x64-windows-cuda" / "bin" / "glomap.exe"),
+    str(Path.home() / "Downloads" / "glomap-x64-windows-nocuda" / "bin" / "glomap.exe"),
+]
+
+
+def find_glomap() -> str:
+    return which("glomap", GLOMAP_GUESSES) or ""
+
+
+# Same default install folder SplatReady documents, plus the 2.1 folder name.
+REALITYSCAN_GUESSES = [
+    r"C:\Program Files\Epic Games\RealityScan_2.1\RealityScan.exe",
+    r"C:\Program Files\Epic Games\RealityScan_2.0\RealityScan.exe",
+    r"C:\Program Files\Epic Games\RealityScan\RealityScan.exe",
+]
+
+
+def find_realityscan() -> str:
+    return which("RealityScan", REALITYSCAN_GUESSES) or ""
+
+
+@dataclass
+class ColmapInfo:
+    version: tuple[int, int] | None = None
+    has_global_mapper: bool = False
+    gpu: bool | None = None  # None = unknown
+    text: str = ""
+
+    def describe(self) -> str:
+        if not self.version:
+            return "COLMAP version unknown"
+        v = f"COLMAP {self.version[0]}.{self.version[1]}"
+        g = "" if self.gpu is None else (" with CUDA" if self.gpu else " WITHOUT GPU (slow feature extraction)")
+        return v + g
+
+
+def parse_colmap_help(text: str) -> ColmapInfo:
+    """`colmap help` prints e.g. 'COLMAP 4.2.1 (Commit abc on 2026-09-29 with CUDA)' then the command list."""
+    m = re.search(r"COLMAP\s+(\d+)\.(\d+)", text)
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    gpu = None
+    if "with CUDA" in first or "with HIP" in first:
+        gpu = True
+    elif "without" in first:
+        gpu = False
+    return ColmapInfo(version=(int(m.group(1)), int(m.group(2))) if m else None,
+                      has_global_mapper=re.search(r"\bglobal_mapper\b", text) is not None, gpu=gpu, text=first)
+
+
+_colmap_info_cache: dict[str, ColmapInfo] = {}
+
+
+def colmap_info(colmap: str) -> ColmapInfo:
+    if not colmap:
+        return ColmapInfo()
+    if colmap in _colmap_info_cache:
+        return _colmap_info_cache[colmap]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        out = subprocess.run([colmap, "help"], capture_output=True, text=True, errors="replace", timeout=60,
+                             creationflags=flags)
+        info = parse_colmap_help((out.stdout or "") + "\n" + (out.stderr or ""))
+    except Exception:
+        info = ColmapInfo()
+    _colmap_info_cache[colmap] = info
+    return info
+
+
+def _group_key(name: str) -> str:
+    """Frames cut from 360 video are <prefix>f00001_v3.jpg: all views of one moment share a key."""
+    return re.sub(r"_v\d+(\.[^.]+)$", "", name)
+
+
+def cap_frames(img_dir: Path, max_frames: int, log: Log | None = None) -> int:
+    """Delete evenly spaced extra frames so at most max_frames moments remain (0 = no cap).
+
+    Views cut from the same 360 frame stay together. Only used on folders this plugin wrote itself.
+    Returns the number of frames (moments) kept.
+    """
+    files = sorted(p for p in img_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
+    groups: dict[str, list[Path]] = {}
+    for f in files:
+        groups.setdefault(_group_key(f.name), []).append(f)
+    keys = list(groups)
+    if not max_frames or len(keys) <= max_frames:
+        return len(keys)
+    step = len(keys) / max_frames
+    keep = {keys[int(i * step)] for i in range(max_frames)}
+    for k in keys:
+        if k not in keep:
+            for f in groups[k]:
+                f.unlink()
+    if log:
+        log(f"Frame cap: kept {len(keep)} of {len(keys)} frames, evenly spaced.")
+    return len(keep)
+
+
 def videos_in(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
@@ -93,11 +198,22 @@ def extract_frames(r: Runner, ffmpeg: str, source: Path, out_dir: Path, fps: flo
     return sum(1 for _ in out_dir.glob("*.jpg"))
 
 
+METHODS = ["glomap", "colmap", "realityscan"]
+
+
 def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: bool,
                  matcher: str, single_camera: bool, on_step: Callable[[int, int, str], None],
                  pinhole_params: tuple[float, float, float, float] | None = None,
-                 masks: Path | None = None, seq_overlap: int | None = None) -> Path:
-    """Full COLMAP SfM + undistort. Returns dataset root (has images/ and sparse/0 text model).
+                 masks: Path | None = None, seq_overlap: int | None = None,
+                 method: str = "colmap", glomap: str = "", loop_detection: bool = True,
+                 info: ColmapInfo | None = None) -> Path:
+    """COLMAP features + matching, then a global (GLOMAP) or incremental mapper, then undistort.
+
+    Returns the dataset root (has images/ and sparse/0 text model).
+
+    method "glomap": `colmap global_mapper` when COLMAP is 4.0+ (GLOMAP was merged into COLMAP there),
+    otherwise standalone `glomap mapper` if glomap.exe is set, otherwise the classic mapper. If the
+    global mapper fails or builds nothing, the classic mapper runs on the same matches.
 
     pinhole_params (fx, fy, cx, cy): images are already perfect pinhole views (cut from 360 video),
     so give COLMAP the exact intrinsics and keep them fixed. masks: folder of <image>.png masks
@@ -105,45 +221,130 @@ def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: b
     """
     work.mkdir(parents=True, exist_ok=True)
     db = work / "database.db"
-    if db.exists():
-        db.unlink()
+    db_global = work / "database_global.db"
+    for f in (db, db_global):
+        if f.exists():
+            f.unlink()
     sparse = work / "sparse"
     und = work / "undistorted"
     for old in (sparse, und):  # a rerun must not pick up models or images from the last run
         if old.exists():
             shutil.rmtree(old)
     sparse.mkdir()
+    if info is None:
+        info = colmap_info(colmap) if method == "glomap" or loop_detection else ColmapInfo()
+    if info.version:
+        r.log(info.describe())
+    if info.gpu is False:
+        r.log("WARNING: this COLMAP build has no GPU support, so SIFT runs on the CPU. Get the CUDA build.")
+
+    # Feature extraction: SIFT on the GPU is COLMAP's default in CUDA builds (FeatureExtraction.use_gpu in
+    # 4.x, SiftExtraction.use_gpu in 3.x, both default 1), so no flag is passed and both versions work.
     extract = [colmap, "feature_extractor", "--database_path", str(db), "--image_path", str(images),
                "--ImageReader.single_camera", "1" if single_camera else "0"]
-    mapper = [colmap, "mapper", "--database_path", str(db), "--image_path", str(images),
-              "--output_path", str(sparse)]
     if pinhole_params:
         extract += ["--ImageReader.camera_model", "PINHOLE",
                     "--ImageReader.camera_params", ",".join(f"{v:.4f}" for v in pinhole_params)]
-        mapper += ["--Mapper.ba_refine_focal_length", "0", "--Mapper.ba_refine_principal_point", "0",
-                   "--Mapper.ba_refine_extra_params", "0"]
     else:
         extract += ["--ImageReader.camera_model", "OPENCV_FISHEYE" if fisheye else "OPENCV"]
     if masks:
         extract += ["--ImageReader.mask_path", str(masks)]
+
     match = [colmap, f"{matcher}_matcher", "--database_path", str(db)]
     if matcher == "sequential" and seq_overlap:
         match += ["--SequentialMatching.overlap", str(seq_overlap)]
-    steps = [("Extracting features", extract), ("Matching features", match), ("Reconstructing", mapper)]
-    total = len(steps) + 2
-    for i, (label, cmd) in enumerate(steps):
-        on_step(i, total, label)
+    # Loop detection needs a vocabulary tree. COLMAP 4.x downloads its default one on first use;
+    # 3.x needs a path to one, so it is only switched on for 4.x.
+    loop = matcher == "sequential" and loop_detection and bool(info.version) and info.version[0] >= 4
+    if matcher == "sequential" and loop_detection and not loop:
+        r.log("Loop detection skipped: needs COLMAP 4.0+ (older versions need a vocab tree file).")
+
+    mapper_kind = "colmap"
+    if method == "glomap":
+        if info.has_global_mapper:
+            mapper_kind = "global"
+        elif glomap and os.path.isfile(glomap):
+            mapper_kind = "glomap"
+        else:
+            r.log("GLOMAP not available: this COLMAP has no global_mapper (needs COLMAP 4.0+) and glomap.exe "
+                  "was not found. Update COLMAP from github.com/colmap/colmap/releases (CUDA build) or set "
+                  "glomap.exe. Falling back to the classic COLMAP mapper for this run.")
+
+    steps: list[tuple[str, Callable[[], None]]] = [("Extracting features", lambda: r.run(extract))]
+
+    def do_match():
+        if not loop:
+            r.run(match)
+            return
+        try:
+            r.run(match + ["--SequentialMatching.loop_detection", "1"])
+        except RuntimeError as e:
+            # Most likely the vocab tree could not be downloaded. Pairs already matched are kept in the DB.
+            r.log(f"Sequential matching with loop detection failed ({e}); retrying without loop detection.")
+            r.run(match)
+
+    steps.append(("Matching features" + (" (with loop detection)" if loop else ""), do_match))
+
+    def classic():
+        cmd = [colmap, "mapper", "--database_path", str(db), "--image_path", str(images),
+               "--output_path", str(sparse)]
+        if pinhole_params:
+            cmd += ["--Mapper.ba_refine_focal_length", "0", "--Mapper.ba_refine_principal_point", "0",
+                    "--Mapper.ba_refine_extra_params", "0"]
         r.run(cmd)
+
+    def global_or_fallback(run_global: Callable[[], None], name: str):
+        try:
+            run_global()
+            if any(p.is_dir() for p in sparse.iterdir()):
+                return
+            r.log(f"{name} produced no model.")
+        except (RuntimeError, OSError) as e:
+            r.log(f"{name} failed: {e}")
+        r.log("Falling back to the classic COLMAP mapper (reusing the features and matches).")
+        shutil.rmtree(sparse)
+        sparse.mkdir()
+        classic()
+
+    if mapper_kind == "global":
+        def run_global():
+            # view_graph_calibrator edits intrinsics and two-view geometries in place, so it works on a copy
+            # (COLMAP docs, "global_mapper"); the untouched database.db stays for the classic fallback.
+            shutil.copy2(db, db_global)
+            if not pinhole_params:
+                r.run([colmap, "view_graph_calibrator", "--database_path", str(db_global)])
+            cmd = [colmap, "global_mapper", "--database_path", str(db_global), "--image_path", str(images),
+                   "--output_path", str(sparse)]
+            if pinhole_params:
+                cmd += ["--GlobalMapper.ba_refine_focal_length", "0", "--GlobalMapper.ba_refine_principal_point", "0",
+                        "--GlobalMapper.ba_refine_extra_params", "0"]
+            r.run(cmd)
+        steps.append(("Reconstructing (GLOMAP, COLMAP global_mapper)", lambda: global_or_fallback(run_global, "global_mapper")))
+    elif mapper_kind == "glomap":
+        def run_glomap():
+            cmd = [glomap, "mapper", "--database_path", str(db), "--image_path", str(images),
+                   "--output_path", str(sparse)]
+            if pinhole_params:
+                cmd += ["--BundleAdjustment.optimize_intrinsics", "0", "--BundleAdjustment.optimize_principal_point", "0"]
+            r.run(cmd)
+        steps.append(("Reconstructing (GLOMAP)", lambda: global_or_fallback(run_glomap, "glomap mapper")))
+    else:
+        steps.append(("Reconstructing (COLMAP incremental)", classic))
+
+    total = len(steps) + 2
+    for i, (label, fn) in enumerate(steps):
+        on_step(i, total, label)
+        fn()
     models = sorted(p for p in sparse.iterdir() if p.is_dir())
     if not models:
         raise RuntimeError("COLMAP could not build a model (not enough overlap or texture).")
     # Pick the model with most registered images (largest images.bin).
     best = max(models, key=lambda p: (p / "images.bin").stat().st_size if (p / "images.bin").exists() else 0)
     r.log(f"Using model {best.name}")
-    on_step(3, total, "Undistorting")
+    on_step(len(steps), total, "Undistorting")
     r.run([colmap, "image_undistorter", "--image_path", str(images), "--input_path", str(best),
            "--output_path", str(und), "--output_type", "COLMAP"])
-    on_step(4, total, "Converting to text")
+    on_step(len(steps) + 1, total, "Converting to text")
     txt = und / "sparse" / "0"
     txt.mkdir(parents=True, exist_ok=True)
     r.run([colmap, "model_converter", "--input_path", str(und / "sparse"),
@@ -153,4 +354,67 @@ def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: b
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(masks, dst)
+    return und
+
+
+def align_realityscan(r: Runner, realityscan: str, images: Path, work: Path,
+                      on_step: Callable[[int, int, str], None] | None = None) -> Path:
+    """RealityScan headless alignment, ported from SplatReady's core/realityscan_processor.py.
+
+    Same command line, same output layout (work/undistorted/{images, sparse/0}) and the same clean-up
+    of RealityScan 2.0 / 2.1 output quirks. work is the equivalent of SplatReady's <output>/colmap.
+    """
+    if not images.exists():
+        raise FileNotFoundError(f"Images folder not found: {images}")
+    if not realityscan or not Path(realityscan).exists():
+        raise FileNotFoundError(f"RealityScan executable not found: {realityscan or '(not set)'}. Install "
+                                "RealityScan from the Epic Games Launcher and set RealityScan.exe.")
+    project_dir = work
+    und = project_dir / "undistorted"
+    und_images = und / "images"
+    sparse_0 = und / "sparse" / "0"
+    if und.exists():  # a rerun must not mix in last run's images (SplatReady doesn't clear; we do)
+        shutil.rmtree(und)
+    for d in (und_images, sparse_0):
+        d.mkdir(parents=True, exist_ok=True)
+    project_file = project_dir / "realityscan_project.rsproj"
+    registration_file = sparse_0 / "registration.txt"
+    (sparse_0 / "points3D.txt").write_text(
+        "# 3D point list with one line of data per point:\n"
+        "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n"
+        "# Number of points: 0\n")
+    cmd = [realityscan, "-headless", "-newScene", "-addFolder", str(images), "-set", "appIncSubdirs=false",
+           "-align", "-selectMaximalComponent", "-exportRegistration", str(registration_file),
+           "-exportUndistortedImages", str(und_images), "-save", str(project_file), "-quit"]
+    if on_step:
+        on_step(0, 2, "Aligning in RealityScan (headless)")
+    r.run(cmd)
+    if on_step:
+        on_step(1, 2, "Collecting RealityScan export")
+    r.log("Registration exported" if registration_file.exists() else "Warning: registration.txt was not created")
+    n = len(list(und_images.glob("*")))
+    r.log(f"Exported {n} undistorted images" if n else "Warning: no undistorted images were exported")
+    # RealityScan 2.1 nests sparse/0/sparse/0/{cameras,images,points3D}.txt; move them up.
+    sparse_dir = und / "sparse"
+    for name in ("cameras.txt", "images.txt", "points3D.txt"):
+        target = sparse_0 / name
+        if target.exists() and (name != "points3D.txt" or target.stat().st_size > 200):
+            continue
+        for f in sparse_dir.rglob(name):
+            if f.parent != sparse_0 and f.stat().st_size > 0:
+                shutil.copy2(f, target)
+                r.log(f"  Copied {name} from {f.parent}")
+                break
+    # RealityScan 2.0 drops images into sparse/0, 2.1 makes nested folders: remove both.
+    for item in sparse_0.iterdir():
+        if item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+        elif item.suffix.lower() != ".txt":
+            item.unlink()
+    for extra in ("registration.txt", "imagelist.lst"):
+        (sparse_0 / extra).unlink(missing_ok=True)
+    missing = [n for n in ("cameras.txt", "images.txt") if not (sparse_0 / n).exists()]
+    if missing:
+        raise RuntimeError(f"RealityScan did not export {', '.join(missing)}. Try aligning once in the "
+                           "RealityScan app to check the images align.")
     return und

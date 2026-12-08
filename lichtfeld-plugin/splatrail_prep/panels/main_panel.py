@@ -17,7 +17,10 @@ SETTINGS = Path.home() / ".lichtfeld" / "splatrail_prep.json"
 SOURCES = ["Splatrail / COLMAP dataset (already aligned)", "Video file or folder", "Folder of photos",
            "360 video: Osmo 360 .osv (OpenOSV) or equirect .mp4"]
 OSV360 = 3
-MATCHERS = ["exhaustive", "sequential"]
+METHODS = ["GLOMAP (global, fastest)", "COLMAP (incremental, classic)", "RealityScan (headless)"]
+GLOMAP, COLMAP, REALITYSCAN = 0, 1, 2
+MATCHING = ["Auto (sequential for video, exhaustive for photos)", "Sequential (video frames)",
+            "Exhaustive (any photos, slow)"]
 GREEN, AMBER, RED, GREY = (0.4, 0.85, 0.5, 1), (0.95, 0.75, 0.3, 1), (0.95, 0.4, 0.4, 1), (0.7, 0.7, 0.7, 1)
 COLORS = {"error": RED, "warn": AMBER, "info": GREY}
 
@@ -32,7 +35,10 @@ class MainPanel(lf.ui.Panel):
 
     def __init__(self):
         self.s = {"source_kind": 0, "source": "", "output": "", "fps": 2.0, "colmap": "", "ffmpeg": "",
-                  "fisheye": False, "matcher": 0, "single_camera": True, "threshold": 0.4,
+                  "fisheye": False, "single_camera": True, "threshold": 0.4,
+                  # alignment
+                  "method": GLOMAP, "glomap": "", "realityscan": "", "matching": 0, "loop_detection": True,
+                  "max_frames": 500,
                   # 360 / .osv
                   "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
                   "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
@@ -44,6 +50,9 @@ class MainPanel(lf.ui.Panel):
         self.s["colmap"] = self.s["colmap"] or pl.find_colmap()
         self.s["ffmpeg"] = self.s["ffmpeg"] or pl.find_ffmpeg()
         self.s["osvtool"] = self.s["osvtool"] or osv.find_osvtool()
+        self.s["glomap"] = self.s["glomap"] or pl.find_glomap()
+        self.s["realityscan"] = self.s["realityscan"] or pl.find_realityscan()
+        self._colmap_probe: tuple[str, pl.ColmapInfo | None] = ("", None)
         self._lock = threading.Lock()
         self._log: list[str] = []
         self._status, self._progress, self._busy = "Idle", 0.0, False
@@ -95,6 +104,47 @@ class MainPanel(lf.ui.Panel):
         if self.s["source_kind"] == 0 and self.s["source"]:
             return Path(self.s["source"])
         return self._dataset
+
+    def _probe_colmap(self):
+        """Ask colmap.exe its version in the background, so the panel can say whether GLOMAP is built in."""
+        path = self.s["colmap"]
+        if path == self._colmap_probe[0]:
+            return
+        self._colmap_probe = (path, None)
+
+        def run():
+            info = pl.colmap_info(path)
+            if self._colmap_probe[0] == path:
+                self._colmap_probe = (path, info)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _matcher(self, video: bool) -> str:
+        m = self.s["matching"]
+        if m == 1:
+            return "sequential"
+        if m == 2:
+            return "exhaustive"
+        return "sequential" if video else "exhaustive"
+
+    def _align(self, r, images: Path, out: Path, *, video: bool, p0: float, p1: float, **kw) -> Path:
+        """Run the chosen alignment method. Output is always <out>/colmap/undistorted/{images,sparse/0}."""
+        s = self.s
+        n_img = len(cm.list_images(images))
+        if n_img < 20:
+            raise RuntimeError(f"Only {n_img} images, too few to align.")
+        step = lambda j, t, label: self._set(label, p0 + (p1 - p0) * j / t)
+        if s["method"] == REALITYSCAN:
+            if kw.get("masks"):
+                self.log("Note: RealityScan headless is not given the masks; they are only used by COLMAP/GLOMAP.")
+            return pl.align_realityscan(r, s["realityscan"], images, out / "colmap", on_step=step)
+        if not s["colmap"]:
+            raise RuntimeError("COLMAP not found. Set colmap.exe (CUDA build from github.com/colmap/colmap/releases). "
+                               "GLOMAP also runs through COLMAP 4.0+.")
+        method = "glomap" if s["method"] == GLOMAP else "colmap"
+        return pl.align_colmap(r, s["colmap"], images, out / "colmap", matcher=self._matcher(video),
+                               method=method, glomap=s["glomap"], loop_detection=s["loop_detection"],
+                               on_step=step, **kw)
 
     # ---- jobs (worker threads) -----------------------------------------------------------
     def _job_check(self, r):
@@ -150,6 +200,8 @@ class MainPanel(lf.ui.Panel):
             prefix = f"{clip.stem}_" if n > 1 else ""
             k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, s["fps"], spec)
             self.log(f"{clip.name}: {k} images ({len(keep)} views per frame)")
+        if s["max_frames"]:
+            pl.cap_frames(images, int(s["max_frames"]), self.log)
         if s["mask"]:
             self._set("Writing operator masks", 0.43)
             m = osv.write_masks(r, s["ffmpeg"], images, masks, spec, operator_yaw=s["op_yaw"],
@@ -157,20 +209,14 @@ class MainPanel(lf.ui.Panel):
             self.log(f"{m} masks written (white = keep) to {masks}")
         if not s["align360"]:
             self._info, self._scores, self._dataset = None, [], None
-            self.log(f"Images ready for RealityScan: {images}" + (f" (masks: {masks})" if s["mask"] else ""))
-            self.log("Align in RealityScan, export COLMAP text, then load it with the first source type.")
+            self.log(f"Images ready: {images}" + (f" (masks: {masks})" if s["mask"] else ""))
+            self.log("Align them yourself, export COLMAP text, then load it with the first source type.")
             return
-        if not s["colmap"]:
-            raise RuntimeError("COLMAP not found. Set colmap.exe path, or untick 'Align with COLMAP' to stop at images.")
-        n_img = len(cm.list_images(images))
-        if n_img < 20:
-            raise RuntimeError(f"Only {n_img} images, too few to align.")
         f = spec.focal()
-        self._dataset = pl.align_colmap(
-            r, s["colmap"], images, out / "colmap", fisheye=False, matcher=MATCHERS[s["matcher"]],
-            single_camera=True, pinhole_params=(f, f, spec.size / 2, spec.size / 2),
-            masks=masks if s["mask"] else None, seq_overlap=5 * len(keep),
-            on_step=lambda j, t, label: self._set(label, 0.45 + 0.5 * j / t))
+        self._dataset = self._align(
+            r, images, out, video=True, p0=0.45, p1=0.95, fisheye=False, single_camera=True,
+            pinhole_params=(f, f, spec.size / 2, spec.size / 2),
+            masks=masks if s["mask"] else None, seq_overlap=5 * len(keep))
         self._job_check(r)
 
     def _job_prepare(self, r):
@@ -187,19 +233,15 @@ class MainPanel(lf.ui.Panel):
                 raise RuntimeError("FFmpeg not found. Set its path.")
             self._set("Extracting frames", 0.02)
             images = out / "frames"
+            if images.exists():  # old frames from a run at another fps must not mix in
+                shutil.rmtree(images)
             n = pl.extract_frames(r, self.s["ffmpeg"], Path(self.s["source"]), images, self.s["fps"])
             self.log(f"{n} frames extracted")
+            if self.s["max_frames"]:
+                pl.cap_frames(images, int(self.s["max_frames"]), self.log)
         if kind in (1, 2):
-            if not self.s["colmap"]:
-                raise RuntimeError("COLMAP not found. Set colmap.exe path.")
-            n_img = len(cm.list_images(images))
-            if n_img < 20:
-                raise RuntimeError(f"Only {n_img} images, too few to align.")
-            matcher = "sequential" if kind == 1 and self.s["matcher"] == 1 else MATCHERS[self.s["matcher"]]
-            self._dataset = pl.align_colmap(
-                r, self.s["colmap"], images, out / "colmap", fisheye=self.s["fisheye"], matcher=matcher,
-                single_camera=self.s["single_camera"],
-                on_step=lambda i, t, label: self._set(label, 0.1 + 0.85 * i / t))
+            self._dataset = self._align(r, images, out, video=kind == 1, p0=0.1, p1=0.95,
+                                        fisheye=self.s["fisheye"], single_camera=self.s["single_camera"])
         self._job_check(r)
 
     def _import(self):
@@ -249,17 +291,17 @@ class MainPanel(lf.ui.Panel):
         # 2. Align
         if kind in (1, 2) or (kind == OSV360 and s["align360"]):
             ui.separator()
-            ui.label("2. Align (COLMAP)")
-            _, s["colmap"] = ui.path_input("colmap.exe", s["colmap"], folder_mode=False)
+            ui.label("2. Align")
             if kind == 1:
                 _, s["ffmpeg"] = ui.path_input("ffmpeg.exe", s["ffmpeg"], folder_mode=False)
-            _, s["matcher"] = ui.combo("Matching", s["matcher"], ["Exhaustive (any photos)", "Sequential (video)"])
-            if kind == OSV360:
-                ui.text_disabled("Sequential is much faster for 360 (views x frames adds up). Exhaustive under ~500 images.")
+            if kind in (1, OSV360):
+                _, s["max_frames"] = ui.slider_int("Max frames (0 = no cap)", int(s["max_frames"]), 0, 2000)
+                ui.text_disabled("Extra frames are dropped evenly after extraction. 300-600 is plenty for most scenes.")
+            _, s["method"] = ui.combo("Method", s["method"], METHODS)
+            if s["method"] == REALITYSCAN:
+                self._draw_realityscan(ui)
             else:
-                _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
-                _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
-            ui.text_disabled("RealityScan users: align there, export COLMAP text, then use the first source type.")
+                self._draw_colmap(ui, kind)
 
         # 3. Check
         ui.separator()
@@ -297,6 +339,44 @@ class MainPanel(lf.ui.Panel):
             for line in lines:
                 ui.text_wrapped(line)
 
+    def _draw_colmap(self, ui, kind):
+        s = self.s
+        _, s["colmap"] = ui.path_input("colmap.exe", s["colmap"], folder_mode=False)
+        self._probe_colmap()
+        info = self._colmap_probe[1]
+        if not s["colmap"]:
+            ui.text_colored("colmap.exe not found: get the CUDA build from github.com/colmap/colmap/releases.", RED)
+        elif info and info.gpu is False:
+            ui.text_colored(info.describe() + ". Use the CUDA build for GPU SIFT.", AMBER)
+        if s["method"] == GLOMAP:
+            if info and info.has_global_mapper:
+                ui.text_colored(f"{info.describe()}: GLOMAP is built in (global_mapper). glomap.exe not needed.", GREEN)
+            elif info and info.version:
+                ui.text_colored(f"{info.describe()} has no built-in GLOMAP (needs 4.0+). Update COLMAP, or set "
+                                "glomap.exe below. Without either, the classic mapper runs.", AMBER)
+            if not (info and info.has_global_mapper):
+                _, s["glomap"] = ui.path_input("glomap.exe (only for COLMAP 3.x)", s["glomap"], folder_mode=False)
+            ui.text_disabled("Global SfM: one solve for all cameras instead of adding them one by one. Usually "
+                             "10x+ faster than classic. If it fails, the classic mapper runs on the same matches.")
+        _, s["matching"] = ui.combo("Matching", s["matching"], MATCHING)
+        if self._matcher(kind in (1, OSV360)) == "sequential":
+            _, s["loop_detection"] = ui.checkbox("Loop detection (COLMAP 4.0+)", s["loop_detection"])
+            ui.text_disabled("Also matches frames that revisit an earlier spot. First run downloads a vocab tree.")
+        if kind == OSV360:
+            ui.text_disabled("Sequential is much faster for 360 (views x frames adds up). Exhaustive under ~500 images.")
+        else:
+            _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
+            _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
+
+    def _draw_realityscan(self, ui):
+        s = self.s
+        _, s["realityscan"] = ui.path_input("RealityScan.exe", s["realityscan"], folder_mode=False)
+        if not s["realityscan"]:
+            ui.text_colored("RealityScan.exe not found: install RealityScan from the Epic Games Launcher "
+                            "(default C:\\Program Files\\Epic Games\\RealityScan_2.0).", AMBER)
+        ui.text_disabled("Runs RealityScan headless like SplatReady: align, keep the largest component, export "
+                         "registration and undistorted images into output\\colmap\\undistorted.")
+
     def _draw_360(self, ui):
         s = self.s
         ui.separator()
@@ -323,7 +403,7 @@ class MainPanel(lf.ui.Panel):
             _, s["op_yaw"] = ui.slider_float("Operator yaw (deg)", float(s["op_yaw"]), -180.0, 180.0)
             _, s["op_width"] = ui.slider_float("Operator width (deg)", float(s["op_width"]), 20.0, 140.0)
             _, s["nadir"] = ui.slider_float("Mask below horizon (deg)", float(s["nadir"]), 10.0, 80.0)
-        _, s["align360"] = ui.checkbox("Align with COLMAP (untick to stop at images for RealityScan)", s["align360"])
+        _, s["align360"] = ui.checkbox("Align (untick to stop at images)", s["align360"])
 
     def _draw_report(self, ui, busy):
         info = self._info

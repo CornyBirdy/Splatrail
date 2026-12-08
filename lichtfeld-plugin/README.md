@@ -20,8 +20,8 @@ Pick a source type, then use the buttons.
 | Source type | What happens |
 | --- | --- |
 | **Splatrail / COLMAP dataset** | Checks it (see below). Use this for Splatrail exports and for RealityScan aligned in RealityScan and exported as *COLMAP text*. |
-| **Video file or folder** | FFmpeg extracts frames at the fps you choose, COLMAP aligns them, then the check runs. |
-| **Folder of photos** | COLMAP aligns them, then the check runs. |
+| **Video file or folder** | FFmpeg extracts frames at the fps you choose (capped at *Max frames*), the chosen method aligns them, then the check runs. |
+| **Folder of photos** | The chosen method aligns them, then the check runs. |
 | **360 video: Osmo 360 .osv or equirect .mp4** | `.osv` clips are stitched to equirect with [OpenOSV](https://github.com/Kemerd/OpenOSV), each frame is cut into flat views (with optional operator masks), COLMAP aligns them, then the check runs. See below. |
 
 **Check** covers: the `images/` folder and `sparse/0` model exist, every registered image is on disk,
@@ -31,6 +31,55 @@ and per-image sharpness (variance of the Laplacian relative to the set's median)
 to `images_rejected/`. **Import into LichtFeld** loads the dataset for training.
 
 Settings (paths, fps, options) are remembered in `%USERPROFILE%\.lichtfeld\splatrail_prep.json`.
+
+## Alignment methods
+
+Pick one under **2. Align > Method**. All three write the same thing, `output\colmap\undistorted\`
+with `images\` and `sparse\0\` (COLMAP text), so the check and import work the same way.
+
+| Method | What runs |
+| --- | --- |
+| **GLOMAP** (default) | COLMAP SIFT features (on the GPU in the CUDA build), matching, then GLOMAP global SfM. |
+| **COLMAP** | The same features and matching, then COLMAP's classic incremental `mapper`. |
+| **RealityScan** | RealityScan headless, exactly as SplatReady does it (see below). |
+
+**GLOMAP** solves all camera rotations and positions at once instead of adding images one at a time,
+which is usually 10x or more faster than the classic mapper with similar quality. Standalone GLOMAP
+has been folded into COLMAP: since **COLMAP 4.0** it is the built-in `colmap global_mapper` command, and
+the old `glomap.exe` repository is deprecated. So the plugin does this:
+
+1. COLMAP 4.0 or newer (it asks `colmap help`): copies the database, runs `colmap view_graph_calibrator`
+   on the copy (COLMAP's docs recommend it when there are no good focal length priors, which is the case
+   for frames cut from video), then `colmap global_mapper`. No `glomap.exe` needed.
+2. Older COLMAP: runs `glomap mapper --database_path ... --image_path ... --output_path ...` if
+   **glomap.exe** is set or found (on `PATH`, `C:\glomap\bin`, `%USERPROFILE%\glomap\bin`, or a
+   `glomap-x64-windows-*` folder in Downloads).
+3. Neither: logs why and runs the classic mapper.
+
+If the global mapper fails or builds no model, the classic mapper runs on the same features and matches,
+so a failed GLOMAP run costs only the GLOMAP step.
+
+**Matching.** *Auto* uses sequential matching for video and 360 frames and exhaustive for a photo folder.
+Sequential matches each frame with its neighbours, which is far faster than exhaustive (every pair) on a
+long video. With *Loop detection* on (COLMAP 4.0+), it also matches frames that come back to a place
+seen earlier, using COLMAP's default vocabulary tree, which COLMAP downloads on first use. If that
+fails, matching reruns without loop detection.
+
+**Max frames** (video and 360, default 500, 0 = no cap) drops extra frames evenly after extraction, so a
+long clip at a high fps doesn't blow up the run. For 360, all views of one moment are kept or dropped
+together. It never touches a photo folder you point it at.
+
+For speed on a CPU-bound PC: GLOMAP + sequential matching + a frame cap is the fast path. Get the
+**CUDA** build of COLMAP 4.x from [github.com/colmap/colmap/releases](https://github.com/colmap/colmap/releases);
+the panel warns if your COLMAP has no GPU support.
+
+**RealityScan** follows SplatReady's `realityscan_processor.py`:
+`RealityScan.exe -headless -newScene -addFolder <images> -set appIncSubdirs=false -align -selectMaximalComponent -exportRegistration <undistorted\sparse\0\registration.txt> -exportUndistortedImages <undistorted\images> -save <colmap\realityscan_project.rsproj> -quit`,
+then the same fix-ups SplatReady does for RealityScan 2.0 and 2.1 output (moving nested
+`sparse\0\sparse\0\*.txt` up, removing stray images and `registration.txt`). Install RealityScan from the
+Epic Games Launcher; the panel looks in `C:\Program Files\Epic Games\RealityScan_2.1` and `_2.0`.
+One difference from SplatReady: the old `undistorted` folder is cleared first so reruns don't mix.
+Masks from the 360 path are not passed to RealityScan.
 
 ## 360 video and Osmo 360 .osv
 
@@ -50,9 +99,10 @@ exports from DJI Studio work too, and can be mixed in), pick an output folder, a
    behind the camera (*Operator yaw*, default 180) and everything more than 40 degrees below the horizon.
    COLMAP ignores features there, and the masks are copied next to the aligned images, where
    LichtFeld's loader finds them (turn masks on in the training settings to use them).
-4. **Align.** COLMAP gets the exact pinhole intrinsics of the views and keeps them fixed. Use
-   *Sequential* matching unless you have only a few hundred images. Untick *Align with COLMAP* to stop
-   after step 3 and align `output\views\images` in RealityScan instead.
+4. **Align.** With GLOMAP or COLMAP, the exact pinhole intrinsics of the views are given and kept
+   fixed (`view_graph_calibrator` is skipped since the intrinsics are known). Use sequential matching
+   unless you have only a few hundred images. Untick *Align* to stop after step 3 and align
+   `output\views\images` yourself.
 
 Stabilisation is off by default so you and the pole stay in the same place in every frame, which is what
 the fixed masks assume. `horizon` levels the views and works too if you mask more generously.
@@ -68,7 +118,9 @@ with a message saying where to get it; equirect `.mp4` input still works.
 
 ## Requirements for the align step
 
-- [COLMAP](https://colmap.github.io/) (the CUDA build, `colmap.exe` on PATH or set in the panel)
+- [COLMAP](https://colmap.github.io/) 4.0 or newer, CUDA build (`colmap.exe` on PATH or set in the panel).
+  This also gives you GLOMAP. Older COLMAP works with the classic mapper, or with a separate `glomap.exe`.
+- RealityScan, only for the RealityScan method
 - FFmpeg on PATH, for video and 360 (`winget install Gyan.FFmpeg`)
 - OpenOSV's `osvtool.exe`, for `.osv` only (see above)
 
@@ -80,6 +132,7 @@ The core logic has no LichtFeld dependency and is tested with plain Python:
 pip install Pillow
 python tests/test_core.py
 python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are faked
+python tests/test_align.py    # colmap, glomap and RealityScan are faked
 ```
 
 ## Not tested yet
@@ -87,8 +140,14 @@ python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are fak
 Written against the LichtFeld plugin docs without being run inside LichtFeld Studio, so expect to fix
 small things on first load. Specifically unverified: the panel widgets (`path_input`, `combo`,
 `progress_bar`, interval refresh), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
-command line against your install, and the Splatrail phone export loading in this flow. RealityScan is
-not driven automatically; its headless CLI is not wired up.
+command line against your install, and the Splatrail phone export loading in this flow.
+
+The alignment methods are untested against real tools. The GLOMAP path's commands and flags
+(`view_graph_calibrator`, `global_mapper`, `GlobalMapper.ba_refine_*`, `SequentialMatching.loop_detection`)
+are checked against the COLMAP 4.0.0 and 4.2.1 source, and the standalone `glomap mapper` flags against
+GLOMAP 1.2.0's source, but none has been run here, and the tests use fake executables. Whether
+`glomap.exe` 1.2.0 can read a database written by your COLMAP 3.x version is unverified. The RealityScan
+command is copied from SplatReady, not run.
 
 The 360 / `.osv` path is also untested on Windows and with a real `.osv`: the `osvtool render` command
 is taken from OpenOSV's README and source, not run; the view cutting and mask filters are tested with
