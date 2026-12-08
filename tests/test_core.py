@@ -1,7 +1,7 @@
 import sys, tempfile, unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "splatrail_prep"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import colmap_model as cm, quality as q  # noqa: E402
 from PIL import Image, ImageFilter  # noqa: E402
 import random  # noqa: E402
