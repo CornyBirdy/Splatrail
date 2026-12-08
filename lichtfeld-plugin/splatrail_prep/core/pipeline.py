@@ -94,24 +94,42 @@ def extract_frames(r: Runner, ffmpeg: str, source: Path, out_dir: Path, fps: flo
 
 
 def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: bool,
-                 matcher: str, single_camera: bool, on_step: Callable[[int, int, str], None]) -> Path:
-    """Full COLMAP SfM + undistort. Returns dataset root (has images/ and sparse/0 text model)."""
+                 matcher: str, single_camera: bool, on_step: Callable[[int, int, str], None],
+                 pinhole_params: tuple[float, float, float, float] | None = None,
+                 masks: Path | None = None, seq_overlap: int | None = None) -> Path:
+    """Full COLMAP SfM + undistort. Returns dataset root (has images/ and sparse/0 text model).
+
+    pinhole_params (fx, fy, cx, cy): images are already perfect pinhole views (cut from 360 video),
+    so give COLMAP the exact intrinsics and keep them fixed. masks: folder of <image>.png masks
+    (black = ignore); passed to feature extraction and copied next to the output images.
+    """
     work.mkdir(parents=True, exist_ok=True)
     db = work / "database.db"
     if db.exists():
         db.unlink()
     sparse = work / "sparse"
-    sparse.mkdir(exist_ok=True)
     und = work / "undistorted"
-    steps = [
-        ("Extracting features", [colmap, "feature_extractor", "--database_path", str(db),
-                                 "--image_path", str(images),
-                                 "--ImageReader.single_camera", "1" if single_camera else "0",
-                                 "--ImageReader.camera_model", "OPENCV_FISHEYE" if fisheye else "OPENCV"]),
-        ("Matching features", [colmap, f"{matcher}_matcher", "--database_path", str(db)]),
-        ("Reconstructing", [colmap, "mapper", "--database_path", str(db), "--image_path", str(images),
-                            "--output_path", str(sparse)]),
-    ]
+    for old in (sparse, und):  # a rerun must not pick up models or images from the last run
+        if old.exists():
+            shutil.rmtree(old)
+    sparse.mkdir()
+    extract = [colmap, "feature_extractor", "--database_path", str(db), "--image_path", str(images),
+               "--ImageReader.single_camera", "1" if single_camera else "0"]
+    mapper = [colmap, "mapper", "--database_path", str(db), "--image_path", str(images),
+              "--output_path", str(sparse)]
+    if pinhole_params:
+        extract += ["--ImageReader.camera_model", "PINHOLE",
+                    "--ImageReader.camera_params", ",".join(f"{v:.4f}" for v in pinhole_params)]
+        mapper += ["--Mapper.ba_refine_focal_length", "0", "--Mapper.ba_refine_principal_point", "0",
+                   "--Mapper.ba_refine_extra_params", "0"]
+    else:
+        extract += ["--ImageReader.camera_model", "OPENCV_FISHEYE" if fisheye else "OPENCV"]
+    if masks:
+        extract += ["--ImageReader.mask_path", str(masks)]
+    match = [colmap, f"{matcher}_matcher", "--database_path", str(db)]
+    if matcher == "sequential" and seq_overlap:
+        match += ["--SequentialMatching.overlap", str(seq_overlap)]
+    steps = [("Extracting features", extract), ("Matching features", match), ("Reconstructing", mapper)]
     total = len(steps) + 2
     for i, (label, cmd) in enumerate(steps):
         on_step(i, total, label)
@@ -130,4 +148,9 @@ def align_colmap(r: Runner, colmap: str, images: Path, work: Path, *, fisheye: b
     txt.mkdir(parents=True, exist_ok=True)
     r.run([colmap, "model_converter", "--input_path", str(und / "sparse"),
            "--output_path", str(txt), "--output_type", "TXT"])
+    if masks and masks.is_dir():
+        dst = und / "masks"
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(masks, dst)
     return und

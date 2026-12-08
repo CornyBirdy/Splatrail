@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from pathlib import Path
 
 import lichtfeld as lf
 
 from ..core import colmap_model as cm
+from ..core import osv360 as osv
 from ..core import pipeline as pl
 from ..core import quality as q
 
 SETTINGS = Path.home() / ".lichtfeld" / "splatrail_prep.json"
-SOURCES = ["Splatrail / COLMAP dataset (already aligned)", "Video file or folder", "Folder of photos"]
+SOURCES = ["Splatrail / COLMAP dataset (already aligned)", "Video file or folder", "Folder of photos",
+           "360 video: Osmo 360 .osv (OpenOSV) or equirect .mp4"]
+OSV360 = 3
 MATCHERS = ["exhaustive", "sequential"]
 GREEN, AMBER, RED, GREY = (0.4, 0.85, 0.5, 1), (0.95, 0.75, 0.3, 1), (0.95, 0.4, 0.4, 1), (0.7, 0.7, 0.7, 1)
 COLORS = {"error": RED, "warn": AMBER, "info": GREY}
@@ -28,13 +32,18 @@ class MainPanel(lf.ui.Panel):
 
     def __init__(self):
         self.s = {"source_kind": 0, "source": "", "output": "", "fps": 2.0, "colmap": "", "ffmpeg": "",
-                  "fisheye": False, "matcher": 0, "single_camera": True, "threshold": 0.4}
+                  "fisheye": False, "matcher": 0, "single_camera": True, "threshold": 0.4,
+                  # 360 / .osv
+                  "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
+                  "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
+                  "nadir": 40.0, "align360": True}
         try:
             self.s.update(json.loads(SETTINGS.read_text()))
         except Exception:
             pass
         self.s["colmap"] = self.s["colmap"] or pl.find_colmap()
         self.s["ffmpeg"] = self.s["ffmpeg"] or pl.find_ffmpeg()
+        self.s["osvtool"] = self.s["osvtool"] or osv.find_osvtool()
         self._lock = threading.Lock()
         self._log: list[str] = []
         self._status, self._progress, self._busy = "Idle", 0.0, False
@@ -108,10 +117,70 @@ class MainPanel(lf.ui.Panel):
         self.log(f"Removed {n} images from the model; files moved to images_rejected/. images.txt.bak kept.")
         self._job_check(r)
 
+    def _view_spec(self) -> osv.ViewSpec:
+        s = self.s
+        return osv.ViewSpec(views=int(s["views"]), fov=float(s["view_fov"]), pitch=float(s["view_pitch"]),
+                            size=int(s["view_size"]), drop=s["drop_views"])
+
+    def _job_360(self, r, out: Path):
+        """.osv -> OpenOSV equirect .mp4 (skipped for equirect video) -> pinhole views (+ masks) -> COLMAP -> check."""
+        s = self.s
+        if not s["ffmpeg"]:
+            raise RuntimeError("FFmpeg not found. Set the ffmpeg.exe path (winget install Gyan.FFmpeg).")
+        clips = osv.inputs_360(Path(s["source"]))
+        if not clips:
+            raise RuntimeError("No .osv or video files in that folder.")
+        if any(osv.is_osv(c) for c in clips):
+            osv.check_osvtool(s["osvtool"])
+        spec = self._view_spec()
+        keep = spec.kept()
+        views = out / "views"
+        images, masks = views / "images", views / "masks"
+        for d in (images, masks):  # regenerated every run so old settings don't mix in
+            if d.exists():
+                shutil.rmtree(d)
+        n = len(clips)
+        for i, clip in enumerate(clips):
+            video = clip
+            if osv.is_osv(clip):
+                self._set(f"Stitching {clip.name} with OpenOSV ({i + 1}/{n})", 0.02 + 0.4 * i / n)
+                video = osv.stitch_osv(r, s["osvtool"], s["ffmpeg"], clip, out / "stitched" / f"{clip.stem}_360.mp4",
+                                       stab=osv.STAB_MODES[s["osv_stab"]], extra_args=s["osv_extra"])
+            self._set(f"Cutting views from {video.name} ({i + 1}/{n})", 0.02 + 0.4 * (i + 0.7) / n)
+            prefix = f"{clip.stem}_" if n > 1 else ""
+            k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, s["fps"], spec)
+            self.log(f"{clip.name}: {k} images ({len(keep)} views per frame)")
+        if s["mask"]:
+            self._set("Writing operator masks", 0.43)
+            m = osv.write_masks(r, s["ffmpeg"], images, masks, spec, operator_yaw=s["op_yaw"],
+                                operator_width=s["op_width"], nadir_deg=s["nadir"])
+            self.log(f"{m} masks written (white = keep) to {masks}")
+        if not s["align360"]:
+            self._info, self._scores, self._dataset = None, [], None
+            self.log(f"Images ready for RealityScan: {images}" + (f" (masks: {masks})" if s["mask"] else ""))
+            self.log("Align in RealityScan, export COLMAP text, then load it with the first source type.")
+            return
+        if not s["colmap"]:
+            raise RuntimeError("COLMAP not found. Set colmap.exe path, or untick 'Align with COLMAP' to stop at images.")
+        n_img = len(cm.list_images(images))
+        if n_img < 20:
+            raise RuntimeError(f"Only {n_img} images, too few to align.")
+        f = spec.focal()
+        self._dataset = pl.align_colmap(
+            r, s["colmap"], images, out / "colmap", fisheye=False, matcher=MATCHERS[s["matcher"]],
+            single_camera=True, pinhole_params=(f, f, spec.size / 2, spec.size / 2),
+            masks=masks if s["mask"] else None, seq_overlap=5 * len(keep),
+            on_step=lambda j, t, label: self._set(label, 0.45 + 0.5 * j / t))
+        self._job_check(r)
+
     def _job_prepare(self, r):
         """Frames (if video) -> COLMAP (if not aligned) -> check."""
         out = Path(self.s["output"])
         kind = self.s["source_kind"]
+        if not self.s["output"]:
+            raise RuntimeError("Set an output folder.")
+        if kind == OSV360:
+            return self._job_360(r, out)
         images = Path(self.s["source"])
         if kind == 1:
             if not self.s["ffmpeg"]:
@@ -162,19 +231,34 @@ class MainPanel(lf.ui.Panel):
                     s["source"] = v
             _, s["fps"] = ui.slider_float("Frames per second", s["fps"], 0.2, 10.0)
             ui.text_disabled("Walking video: 1-3 fps. Fast drone: 0.5-1.")
-        if kind in (1, 2):
+        if kind == OSV360:
+            if ui.small_button("Pick one .osv or video file..."):
+                pick = getattr(lf.ui, "open_file_dialog", None) or lf.ui.open_video_file_dialog
+                v = pick()
+                if v:
+                    s["source"] = v
+            ui.text_disabled("Or set Input to a folder: every .osv / .mp4 in it is used.")
+            _, s["fps"] = ui.slider_float("Frames per second", s["fps"], 0.2, 5.0)
+            ui.text_disabled("Each frame gives several views. Walking: 0.5-1.5 fps.")
+        if kind in (1, 2, OSV360):
             _, s["output"] = ui.path_input("Output folder", s["output"], folder_mode=True)
 
+        if kind == OSV360:
+            self._draw_360(ui)
+
         # 2. Align
-        if kind in (1, 2):
+        if kind in (1, 2) or (kind == OSV360 and s["align360"]):
             ui.separator()
             ui.label("2. Align (COLMAP)")
             _, s["colmap"] = ui.path_input("colmap.exe", s["colmap"], folder_mode=False)
             if kind == 1:
                 _, s["ffmpeg"] = ui.path_input("ffmpeg.exe", s["ffmpeg"], folder_mode=False)
             _, s["matcher"] = ui.combo("Matching", s["matcher"], ["Exhaustive (any photos)", "Sequential (video)"])
-            _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
-            _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
+            if kind == OSV360:
+                ui.text_disabled("Sequential is much faster for 360 (views x frames adds up). Exhaustive under ~500 images.")
+            else:
+                _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
+                _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
             ui.text_disabled("RealityScan users: align there, export COLMAP text, then use the first source type.")
 
         # 3. Check
@@ -212,6 +296,34 @@ class MainPanel(lf.ui.Panel):
                 lines = self._log[-40:]
             for line in lines:
                 ui.text_wrapped(line)
+
+    def _draw_360(self, ui):
+        s = self.s
+        ui.separator()
+        ui.label("360 stitching (OpenOSV, for .osv only)")
+        _, s["osvtool"] = ui.path_input("osvtool.exe", s["osvtool"], folder_mode=False)
+        if not s["osvtool"]:
+            ui.text_colored("osvtool.exe not found: get OpenOSV from github.com/Kemerd/OpenOSV/releases and "
+                            "point this at cli\\osvtool.exe. Equirect .mp4 still works without it.", AMBER)
+        _, s["ffmpeg"] = ui.path_input("ffmpeg.exe", s["ffmpeg"], folder_mode=False)
+        _, s["osv_stab"] = ui.combo("Stabilisation", s["osv_stab"], osv.STAB_MODES)
+        ui.text_disabled("off keeps you and the pole in the same spot, so the masks line up. Stitched videos are "
+                         "kept in output\\stitched and reused next run.")
+        _, s["osv_extra"] = ui.input_text("Extra osvtool args", s["osv_extra"])
+        ui.separator()
+        ui.label("Equirect to flat views")
+        _, s["views"] = ui.slider_int("Views per frame", int(s["views"]), 3, 12)
+        _, s["view_fov"] = ui.slider_float("View FOV (deg)", float(s["view_fov"]), 60.0, 120.0)
+        _, s["view_pitch"] = ui.slider_float("View pitch (deg)", float(s["view_pitch"]), -30.0, 30.0)
+        _, s["view_size"] = ui.slider_int("View size (px)", int(s["view_size"]), 800, 2400)
+        _, s["drop_views"] = ui.input_text("Skip views (e.g. 3)", s["drop_views"])
+        ui.text_disabled("View 0 looks at yaw 0, then evenly around. Skip the one that faces you if it's all you.")
+        _, s["mask"] = ui.checkbox("Mask operator and pole", s["mask"])
+        if s["mask"]:
+            _, s["op_yaw"] = ui.slider_float("Operator yaw (deg)", float(s["op_yaw"]), -180.0, 180.0)
+            _, s["op_width"] = ui.slider_float("Operator width (deg)", float(s["op_width"]), 20.0, 140.0)
+            _, s["nadir"] = ui.slider_float("Mask below horizon (deg)", float(s["nadir"]), 10.0, 80.0)
+        _, s["align360"] = ui.checkbox("Align with COLMAP (untick to stop at images for RealityScan)", s["align360"])
 
     def _draw_report(self, ui, busy):
         info = self._info

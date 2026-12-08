@@ -1,7 +1,7 @@
 [project]
 name = "splatrail_prep"
-version = "0.1.0"
-description = "Prepare a Splatrail / video / photo dataset for training: frame extraction, COLMAP alignment, quality check, one-click import."
+version = "0.2.0"
+description = "Prepare a Splatrail / video / photo / Osmo 360 .osv dataset for training: frame extraction, COLMAP alignment, quality check, one-click import."
 authors = [{name = "Splatrail"}]
 dependencies = ["Pillow"]
 
