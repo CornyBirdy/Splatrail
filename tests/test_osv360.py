@@ -121,6 +121,33 @@ class T(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             osv.ViewSpec(views=3, drop="0,1,2").kept()
 
+    def test_view_rings(self):
+        spec = osv.ViewSpec(views=6, up_views=3, up_pitch=50, down_views=3, down_pitch=50)
+        self.assertEqual(spec.total, 12)
+        self.assertEqual(spec.kept(), list(range(12)))
+        self.assertEqual([spec.yaw(i) for i in (0, 1, 3)], [0.0, 60.0, -180.0])
+        self.assertEqual([(spec.yaw(i), spec.pitch_of(i)) for i in range(6, 12)],
+                         [(0.0, 50.0), (120.0, 50.0), (-120.0, 50.0), (0.0, -50.0), (120.0, -50.0), (-120.0, -50.0)])
+        self.assertEqual(spec.describe(), "6 around, 3 up, 3 down")
+        self.assertEqual(osv.ViewSpec(views=6, up_views=3, down_views=3, drop="9").kept(),
+                         [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11])
+        self.assertEqual(osv.ViewSpec(views=6).total, 6)   # no rings: same as before
+
+    def test_split_and_masks_with_up_down_rings(self):
+        vid = self.d / "eq.mp4"
+        make_equirect(vid, 2)
+        spec = osv.ViewSpec(views=6, fov=90, size=128, up_views=3, down_views=3)
+        imgs, masks = self.d / "images", self.d / "masks"
+        n = osv.split_equirect(self.r, FFMPEG, vid, imgs, "", 1.0, spec)
+        self.assertEqual(n % 12, 0)
+        self.assertTrue((imgs / "f00001_v11.jpg").exists())
+        osv.write_masks(self.r, FFMPEG, imgs, masks, spec, operator_yaw=180, operator_width=70, nadir_deg=65)
+        down = Image.open(masks / "f00001_v9.jpg.png").convert("L")   # yaw 0, 50 deg down
+        self.assertEqual(down.getpixel((64, 64)), 255)    # centre is at -50 deg: floor kept
+        self.assertEqual(down.getpixel((64, 126)), 0)     # bottom edge reaches past -65 deg: pole cap
+        up = Image.open(masks / "f00001_v6.jpg.png").convert("L")
+        self.assertEqual(up.getpixel((64, 64)), 255)
+
     def test_align_pinhole_args_and_masks(self):
         colmap = fake_tool(self.d, "colmap", """
             def arg(k): return pathlib.Path(a[a.index(k) + 1])

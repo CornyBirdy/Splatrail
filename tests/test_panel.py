@@ -140,7 +140,7 @@ class PanelTest(unittest.TestCase):
         i = calls.index(("input_text", "Output##sp_out"))
         self.assertEqual(calls[i + 1:i + 3], [("same_line", None), ("small_button", "Browse##sp_out_browse")])
         # Advanced widgets are not drawn while their sections are collapsed.
-        for hidden in ("Frames per second", "Views per frame", "Blur sensitivity", "Matching",
+        for hidden in ("Frames per second", "Views around", "Blur sensitivity", "Matching",
                        "Browse##sp_tool_colmap"):
             self.assertNotIn(hidden, labels)
         for header in ("Frames##sp_frames", "360 stitching (.osv only)##sp_stitch", "Flat views and masks##sp_views",
@@ -160,7 +160,7 @@ class PanelTest(unittest.TestCase):
                     self.assertIn("Check Dataset##sp_run", labels)
                     self.assertNotIn("Alignment##sp_method", labels)
                 if kind == tl.OSV360:
-                    self.assertIn("Views per frame", labels)
+                    self.assertIn("Views around", labels)
                 if kind == tl.PHOTOS:
                     self.assertNotIn("File##sp_in_file", labels)
                     self.assertNotIn("Frames per second", labels)
@@ -366,6 +366,28 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(any(w.startswith("COLMAP not found") for w in warnings), warnings)
         labels = ui.labels()
         self.assertLess(labels.index(warnings[0]), labels.index("Run Pipeline##sp_run"))
+
+    def test_old_nadir_default_moves_for_floor_views(self):
+        p = self.panel(nadir=40.0)        # saved by 0.6.1 or older, still the old default
+        self.assertEqual(p.s["nadir"], 65.0)
+        self.assertTrue(p.s["views_updown"])
+        p = self.panel(nadir=30.0)        # picked by the user: kept
+        self.assertEqual(p.s["nadir"], 30.0)
+        p = self.panel(nadir=40.0, settings_version=2)   # chosen after the change: kept
+        self.assertEqual(p.s["nadir"], 40.0)
+
+    def test_view_rings_from_settings(self):
+        jobs = importlib.import_module("splatrail_prep.core.jobs")
+        j = jobs.Jobs(dict(self.mp.DEFAULTS), lambda m: None, lambda *a, **k: None, None)
+        self.assertEqual(j._view_spec().total, 12)
+        j.s["views_updown"] = False
+        self.assertEqual(j._view_spec().total, 6)
+        p = self.panel(views_updown=True, views=6, up_views=2, down_views=4)
+        self.assertEqual(p._views_per_frame(), 12)
+        ui = FakeUI(open_all=True)
+        p.draw(ui)
+        self.assertIn("Views up", ui.labels())
+        self.assertTrue(any("12 views per frame" in str(a[0]) for n, a in ui.calls if n == "text_disabled" and a))
 
     def test_old_settings_file_still_loads(self):
         p = self.panel(source_kind=3, method=2, fps=1.0, osvtool="C:/gone/osvtool.exe")

@@ -93,22 +93,63 @@ def stitch_osv(r: Runner, osvtool: str, ffmpeg: str, clip: Path, out_mp4: Path, 
 
 @dataclass
 class ViewSpec:
-    views: int = 6          # pinhole views per frame, evenly spaced around the horizon
+    """Square pinhole views cut from each equirect frame, in up to three rings.
+
+    View indexes run around the horizon ring first (0 .. views-1), then the up ring, then the down ring.
+    Every view shares one FOV and size, so COLMAP can treat them all as one PINHOLE camera.
+
+    Default layout (6 around + 3 up at +50 + 3 down at -50, 90 degree FOV) was checked numerically
+    (sampling the sphere): it leaves no gap anywhere outside the masked areas, and every view shares
+    at least ~31% of its area with its nearest neighbour. Horizon-only views stop at about +/-41 degrees
+    (the corners of the seam between two views), so sky and floor were never seen before.
+    The up/down rings start at yaw 0 and are spaced 120 degrees apart, so none points straight at the
+    operator (yaw 180 by default).
+    """
+    views: int = 6          # views evenly spaced around the horizon
     fov: float = 90.0       # per-view field of view (square views, so horizontal = vertical)
-    pitch: float = 0.0      # tilt every view up (+) or down (-)
+    pitch: float = 0.0      # tilt the horizon ring up (+) or down (-)
     size: int = 1600        # square view size in pixels
     quality: int = 2        # FFmpeg JPEG q:v, 2 (best) .. 6 (smallest)
     drop: str = ""          # comma list of view indexes to skip, e.g. "3"
+    up_views: int = 0       # extra ring looking up at the sky (0 = none)
+    up_pitch: float = 50.0  # degrees above the horizon
+    down_views: int = 0     # extra ring looking down at the floor (0 = none)
+    down_pitch: float = 50.0  # degrees below the horizon
+
+    @property
+    def total(self) -> int:
+        return self.views + max(0, self.up_views) + max(0, self.down_views)
 
     def kept(self) -> list[int]:
         drop = {int(x) for x in self.drop.replace(" ", "").split(",") if x.strip().lstrip("-").isdigit()}
-        keep = [i for i in range(self.views) if i not in drop]
+        keep = [i for i in range(self.total) if i not in drop]
         if not keep:
             raise RuntimeError("Every view is dropped; keep at least one.")
         return keep
 
+    def _ring(self, i: int) -> tuple[int, int, float]:
+        """(index within ring, ring size, ring pitch) for global view index i."""
+        if i < self.views:
+            return i, self.views, self.pitch
+        i -= self.views
+        if i < self.up_views:
+            return i, self.up_views, self.up_pitch
+        return i - self.up_views, self.down_views, -self.down_pitch
+
     def yaw(self, i: int) -> float:
-        return (i * 360.0 / self.views + 180.0) % 360.0 - 180.0
+        k, n, _ = self._ring(i)
+        return (k * 360.0 / n + 180.0) % 360.0 - 180.0
+
+    def pitch_of(self, i: int) -> float:
+        return self._ring(i)[2]
+
+    def describe(self) -> str:
+        parts = [f"{self.views} around"]
+        if self.up_views:
+            parts.append(f"{self.up_views} up")
+        if self.down_views:
+            parts.append(f"{self.down_views} down")
+        return ", ".join(parts)
 
     def focal(self) -> float:
         """Pinhole focal length in pixels for these square views."""
@@ -120,7 +161,7 @@ def _f(x: float) -> str:
 
 
 def _v360(spec: ViewSpec, i: int, interp: str) -> str:
-    return (f"v360=e:flat:yaw={_f(spec.yaw(i))}:pitch={_f(spec.pitch)}:h_fov={_f(spec.fov)}:"
+    return (f"v360=e:flat:yaw={_f(spec.yaw(i))}:pitch={_f(spec.pitch_of(i))}:h_fov={_f(spec.fov)}:"
             f"v_fov={_f(spec.fov)}:w={spec.size}:h={spec.size}:interp={interp}")
 
 
