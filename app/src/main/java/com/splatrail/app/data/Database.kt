@@ -13,6 +13,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.splatrail.app.capture.Intrinsics
 import com.splatrail.app.math.Pose3
 import com.splatrail.app.math.Quat
@@ -62,6 +64,8 @@ data class KeyframeEntity(
     val meanLuma: Float,
     val exposureNs: Long? = null,
     val iso: Int? = null,
+    /** Fraction of blown-out pixels in the still. Null for frames captured before version 2. */
+    val clippedFraction: Float? = null,
 ) {
     val pose get() = Pose3(Vec3(tx, ty, tz), Quat(qx, qy, qz, qw))
     val intrinsics get() = Intrinsics(fx, fy, cx, cy, width, height)
@@ -120,12 +124,20 @@ interface SessionDao {
     suspend fun deleteKeyframes(ids: List<Long>)
 }
 
-@Database(entities = [SessionEntity::class, KeyframeEntity::class], version = 1, exportSchema = false)
+@Database(entities = [SessionEntity::class, KeyframeEntity::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun sessionDao(): SessionDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE keyframes ADD COLUMN clippedFraction REAL")
+            }
+        }
+
         fun create(context: Context): AppDatabase =
-            Room.databaseBuilder(context, AppDatabase::class.java, "splatrail.db").build()
+            Room.databaseBuilder(context, AppDatabase::class.java, "splatrail.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
     }
 }

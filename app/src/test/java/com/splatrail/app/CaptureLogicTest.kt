@@ -40,9 +40,11 @@ class CaptureLogicTest {
     @Test
     fun colmapPoseOfIdentityCamera() {
         val p = ColmapWriter.worldToCamera(Pose3(Vec3(1f, 2f, 3f), Quat.IDENTITY))
-        // An OpenGL camera with identity rotation is an OpenCV camera rotated 180 degrees about X.
-        assertEquals(0f, p.qw, 1e-6f)
-        assertEquals(1f, kotlin.math.abs(p.qx), 1e-6f)
+        // An OpenGL camera with identity rotation is an OpenCV camera rotated 180 degrees about X,
+        // and the COLMAP world is ARCore's rotated 180 degrees about X: the two cancel.
+        assertEquals(1f, p.qw, 1e-6f)
+        assertEquals(0f, p.qx, 1e-6f)
+        // Centre (1, 2, 3) becomes (1, -2, -3) in the COLMAP world; t = -R * C.
         assertEquals(-1f, p.tx, 1e-5f)
         assertEquals(2f, p.ty, 1e-5f)
         assertEquals(3f, p.tz, 1e-5f)
@@ -64,7 +66,7 @@ class CaptureLogicTest {
             val vGl = k.fy * -local.y / -local.z + k.cy
 
             val c = ColmapWriter.worldToCamera(pose)
-            val cam = Quat(c.qx, c.qy, c.qz, c.qw).rotate(world) + Vec3(c.tx, c.ty, c.tz)
+            val cam = Quat(c.qx, c.qy, c.qz, c.qw).rotate(ColmapWriter.toColmapWorld(world)) + Vec3(c.tx, c.ty, c.tz)
             assertTrue("point must be in front of the COLMAP camera", cam.z > 0)
             assertEquals(uGl, k.fx * cam.x / cam.z + k.cx, 0.05f)
             assertEquals(vGl, k.fy * cam.y / cam.z + k.cy, 0.05f)
@@ -85,7 +87,7 @@ class CaptureLogicTest {
         assertEquals(10, images[0].split(" ").size)
         assertEquals("", images[1])
         assertEquals("000002.jpg", images[2].split(" ").last())
-        // Centre (0,0,1) gives t = -R*C = (0,0,1) for R = diag(1,-1,-1); scale doubles it.
+        // Centre (0,0,1) is (0,0,-1) in the COLMAP world; R = I, so t = -C = (0,0,1); scale doubles it.
         assertEquals(2.0, images[0].split(" ")[7].toDouble(), 1e-5)
 
         val store = PointCloudStore()
@@ -95,6 +97,9 @@ class CaptureLogicTest {
         val point = out.toString().lines().first { !it.startsWith("#") }.split(" ")
         assertEquals(8, point.size)
         assertEquals(1.0, point[1].toDouble(), 1e-6)
+        // Y and Z flip with the COLMAP world.
+        assertEquals(-2.0, point[2].toDouble(), 1e-6)
+        assertEquals(4.0, point[3].toDouble(), 1e-6)
         assertEquals(listOf("10", "20", "30"), point.subList(4, 7))
     }
 

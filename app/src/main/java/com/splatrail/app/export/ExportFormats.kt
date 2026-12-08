@@ -4,6 +4,7 @@ import com.splatrail.app.capture.Intrinsics
 import com.splatrail.app.capture.PointCloudStore
 import com.splatrail.app.math.Pose3
 import com.splatrail.app.math.Quat
+import com.splatrail.app.math.Vec3
 import java.io.OutputStream
 import java.util.Locale
 
@@ -24,16 +25,27 @@ private fun f(v: Float) = f(v.toDouble())
  *
  * ARCore camera axes are +X right, +Y up, -Z forward; COLMAP's are +X right, +Y down, +Z forward
  * and it stores world-to-camera. So: flip Y and Z of the camera frame, then invert.
+ *
+ * The world is turned too. COLMAP has no official up axis, but reconstructions come out with
+ * +Y pointing down and the tools that read them assume so: LichtFeld Studio converts a
+ * transforms.json world into its COLMAP basis with diag(1, -1, -1), and the 3DGS/SIBR viewers
+ * treat -Y as up. Writing ARCore's +Y-up world as-is would load upside down there, and would
+ * differ from what the same scan gives through transforms.json. So the COLMAP world is the
+ * ARCore world turned 180 degrees about X: (x, y, z) -> (x, -y, -z), for poses and points alike.
  */
 object ColmapWriter {
-    /** 180 degrees about X: maps OpenCV camera axes onto OpenGL camera axes. */
+    /** 180 degrees about X: maps OpenCV camera axes onto OpenGL camera axes, and ARCore's world onto COLMAP's. */
     private val FLIP_YZ = Quat(1f, 0f, 0f, 0f)
 
     data class ColmapPose(val qw: Float, val qx: Float, val qy: Float, val qz: Float, val tx: Float, val ty: Float, val tz: Float)
 
+    /** An ARCore world point in the COLMAP world basis. */
+    fun toColmapWorld(p: Vec3) = Vec3(p.x, -p.y, -p.z)
+
     fun worldToCamera(pose: Pose3, scale: Float = 1f): ColmapPose {
-        val w2c = (pose.q * FLIP_YZ).normalized().conjugate()
-        val t = -w2c.rotate(pose.t * scale)
+        val c2w = FLIP_YZ * pose.q * FLIP_YZ
+        val w2c = c2w.normalized().conjugate().let { if (it.w < 0f) Quat(-it.x, -it.y, -it.z, -it.w) else it }
+        val t = -w2c.rotate(toColmapWorld(pose.t * scale))
         return ColmapPose(w2c.w, w2c.x, w2c.y, w2c.z, t.x, t.y, t.z)
     }
 
@@ -73,7 +85,8 @@ object ColmapWriter {
         if (points != null) {
             for (i in 0 until n) {
                 val j = i * 3
-                w.write("${i + 1} ${f(points.xyz[j] * scale)} ${f(points.xyz[j + 1] * scale)} ${f(points.xyz[j + 2] * scale)} ")
+                // Same world turn as the poses: (x, y, z) -> (x, -y, -z).
+                w.write("${i + 1} ${f(points.xyz[j] * scale)} ${f(-points.xyz[j + 1] * scale)} ${f(-points.xyz[j + 2] * scale)} ")
                 w.write("${points.rgb[j].toInt() and 0xFF} ${points.rgb[j + 1].toInt() and 0xFF} ${points.rgb[j + 2].toInt() and 0xFF} 0\n")
             }
         }
@@ -81,7 +94,10 @@ object ColmapWriter {
     }
 }
 
-/** ASCII PLY of the seed cloud, referenced from transforms.json for Nerfstudio's splatfacto. */
+/**
+ * ASCII PLY of the seed cloud, referenced from transforms.json for Nerfstudio's splatfacto and
+ * LichtFeld Studio. Stays in the ARCore world, like transforms.json itself.
+ */
 object PlyWriter {
     fun write(out: OutputStream, points: PointCloudStore, scale: Float = 1f) {
         val w = out.bufferedWriter()
