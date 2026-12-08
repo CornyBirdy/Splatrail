@@ -35,14 +35,28 @@ Tests: `python -m unittest discover -s tests` (needs Pillow).
 
 ## What it does
 
-Pick a source type, then use the buttons.
+The top of the panel is the whole normal workflow:
 
-| Source type | What happens |
+1. **Mode**: what you are starting from (table below).
+2. **Input**: press **File** or **Folder** (or **Browse** for folder-only modes). The chosen path shows underneath.
+3. **Output folder**: press **Browse**.
+4. **Alignment**: GLOMAP (default), COLMAP or RealityScan.
+5. **Run Pipeline** (or **Check Dataset** for an already aligned dataset). The log is right under it,
+   then **Import into LichtFeld** once the dataset passes the check.
+
+If something needed is missing, one short line above Run says what (for example "COLMAP not found ...")
+and where to get it. Everything else is under **Advanced**, in sections that start collapsed:
+*Frames* (fps, max frames), *360 stitching*, *Flat views and masks*, *Alignment settings* (matching,
+loop detection, camera model), *Quality check* (blur sensitivity) and *Tool paths* (a Browse button for
+each of ffmpeg, osvtool, colmap, glomap and RealityScan, plus **Detect again**). The defaults are fine
+to start with.
+
+| Mode | What happens |
 | --- | --- |
-| **Splatrail / COLMAP dataset** | Checks it (see below). Use this for Splatrail exports and for RealityScan aligned in RealityScan and exported as *COLMAP text*. |
-| **Video file or folder** | FFmpeg extracts frames at the fps you choose (capped at *Max frames*), the chosen method aligns them, then the check runs. |
+| **360 video (Osmo 360 .osv or equirect .mp4)** | `.osv` clips are stitched to equirect with [OpenOSV](https://github.com/Kemerd/OpenOSV), each frame is cut into flat views (with optional operator masks), the chosen method aligns them, then the check runs. See below. |
+| **Normal video** | FFmpeg extracts frames at the fps you choose (capped at *Max frames*), the chosen method aligns them, then the check runs. |
 | **Folder of photos** | The chosen method aligns them, then the check runs. |
-| **360 video: Osmo 360 .osv or equirect .mp4** | `.osv` clips are stitched to equirect with [OpenOSV](https://github.com/Kemerd/OpenOSV), each frame is cut into flat views (with optional operator masks), COLMAP aligns them, then the check runs. See below. |
+| **Already aligned dataset (Splatrail / COLMAP)** | Checks it (see below). Use this for Splatrail exports and for RealityScan aligned in RealityScan and exported as *COLMAP text*. |
 
 **Check** covers: the `images/` folder and `sparse/0` model exist, every registered image is on disk,
 how many images got a pose, NaN poses, duplicate positions, several cameras, missing seed points,
@@ -50,11 +64,15 @@ and per-image sharpness (variance of the Laplacian relative to the set's median)
 **Remove flagged** drops blurry images from `images.txt` (backup `images.txt.bak`) and moves the files
 to `images_rejected/`. **Import into LichtFeld** loads the dataset for training.
 
-Settings (paths, fps, options) are remembered in `%USERPROFILE%\.lichtfeld\splatrail_prep.json`.
+Settings (paths, fps, options) are remembered in `%USERPROFILE%\.lichtfeld\splatrail_prep.json` as you
+change them. Tools are found automatically: on `PATH`, in the paths you already picked in SplatReady,
+and in unzipped release folders in Downloads, Desktop, Documents, your home folder, `C:\`,
+`C:\Tools` and `C:\Program Files` (for example `Downloads\colmap-x64-windows-cuda\bin\colmap.exe` or
+`C:\OpenOSV\cli\osvtool.exe`). A path you pick with Browse is kept as long as the file exists.
 
 ## Alignment methods
 
-Pick one under **2. Align > Method**. All three write the same thing, `output\colmap\undistorted\`
+Pick one in the **Alignment** dropdown. All three write the same thing, `output\colmap\undistorted\`
 with `images\` and `sparse\0\` (COLMAP text), so the check and import work the same way.
 
 | Method | What runs |
@@ -103,8 +121,9 @@ Masks from the 360 path are not passed to RealityScan.
 
 ## 360 video and Osmo 360 .osv
 
-Set **Type** to *360 video*, point **Input** at one `.osv` file or a folder of them (equirect `.mp4`
-exports from DJI Studio work too, and can be mixed in), pick an output folder, and press **Prepare**.
+Set **Mode** to *360 video*, press **File** for one `.osv` or **Folder** for a folder of them (equirect
+`.mp4` exports from DJI Studio work too, and can be mixed in), pick an output folder, and press
+**Run Pipeline**. The settings below are under *Advanced*.
 
 1. **Stitch.** Each `.osv` goes through OpenOSV's command-line tool:
    `osvtool render CLIP.OSV --all --mode equirect --color 709 --stab off --crf 16 --no-audio --out output\stitched\CLIP_360.mp4`.
@@ -131,14 +150,15 @@ the fixed masks assume. `horizon` levels the views and works too if you mask mor
 
 Download the Windows release zip from [github.com/Kemerd/OpenOSV/releases](https://github.com/Kemerd/OpenOSV/releases)
 and unzip it somewhere permanent, such as `C:\OpenOSV`. The tool is `cli\osvtool.exe` inside it. The
-panel looks on `PATH`, in `C:\OpenOSV\cli`, and in `OpenOSV*` folders in Downloads and on the
-Desktop; otherwise set **osvtool.exe** yourself. It needs FFmpeg and the Visual C++ 2015-2022
+panel looks on `PATH`, in `C:\OpenOSV\cli`, and in `OpenOSV*` (or any `*\cli\osvtool.exe`) folders in
+Downloads, Desktop, your home folder and `C:\`; otherwise press **Browse** next to it under
+*Advanced > Tool paths*. It needs FFmpeg and the Visual C++ 2015-2022
 Redistributable (x64), which Premiere and Resolve already install. If it's missing, `.osv` runs stop
 with a message saying where to get it; equirect `.mp4` input still works.
 
 ## Requirements for the align step
 
-- [COLMAP](https://colmap.github.io/) 4.0 or newer, CUDA build (`colmap.exe` on PATH or set in the panel).
+- [COLMAP](https://colmap.github.io/) 4.0 or newer, CUDA build (`colmap.exe` on PATH, found automatically, or picked under *Tool paths*).
   This also gives you GLOMAP. Older COLMAP works with the classic mapper, or with a separate `glomap.exe`.
 - RealityScan, only for the RealityScan method
 - FFmpeg on PATH, for video and 360 (`winget install Gyan.FFmpeg`)
@@ -153,13 +173,20 @@ pip install Pillow
 python tests/test_core.py
 python tests/test_osv360.py   # needs ffmpeg on PATH; osvtool and colmap are faked
 python tests/test_align.py    # colmap, glomap and RealityScan are faked
+python tests/test_panel.py    # the panel with a fake lichtfeld module, tool detection, dialogs
 ```
+
+`test_panel.py` checks the panel's logic (which widgets each mode draws and in what order, that the
+advanced sections start collapsed, Browse and Run, settings saving), not how it looks.
 
 ## Not tested yet
 
 Written against the LichtFeld plugin docs without being run inside LichtFeld Studio, so expect to fix
-small things on first load. Specifically unverified: the panel widgets (`path_input`, `combo`,
-`progress_bar`, interval refresh), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
+small things on first load. Specifically unverified: how the panel looks and behaves in LichtFeld (the
+widget calls are copied from SplatReady's panel: `collapsing_header`, `button` with a size,
+`begin_child` log box, `open_folder_dialog`, `open_video_file_dialog` and its PowerShell file dialog for
+`.exe` and `.osv`), whether `open_folder_dialog` accepts `start_dir` on your LichtFeld version (it
+falls back to title only), `lf.load_file(..., is_dataset=True)` on the output, the COLMAP
 command line against your install, and the Splatrail phone export loading in this flow.
 
 The alignment methods are untested against real tools. The GLOMAP path's commands and flags

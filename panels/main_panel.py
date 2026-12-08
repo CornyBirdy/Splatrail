@@ -1,28 +1,63 @@
-"""Splatrail Prep panel: Source -> Check -> Align -> Import, all in one tab."""
+"""Splatrail Prep panel.
+
+Main flow at the top (Mode, Input, Output, Alignment, Run, Log), like SplatReady's panel. Everything else
+sits in collapsed sections underneath. Browse buttons use LichtFeld's own dialogs where it has one
+(folders, video files) and SplatReady's PowerShell file dialog for .osv clips and .exe tools.
+"""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
+import time
 from pathlib import Path
 
 import lichtfeld as lf
 
 from ..core import colmap_model as cm
+from ..core import dialogs
 from ..core import osv360 as osv
 from ..core import pipeline as pl
 from ..core import quality as q
+from ..core import tools as tl
+from ..core.tools import COLMAP, DATASET, GLOMAP, OSV360, PHOTOS, REALITYSCAN, VIDEO  # noqa: F401
 
 SETTINGS = Path.home() / ".lichtfeld" / "splatrail_prep.json"
-SOURCES = ["Splatrail / COLMAP dataset (already aligned)", "Video file or folder", "Folder of photos",
-           "360 video: Osmo 360 .osv (OpenOSV) or equirect .mp4"]
-OSV360 = 3
-METHODS = ["GLOMAP (global, fastest)", "COLMAP (incremental, classic)", "RealityScan (headless)"]
-GLOMAP, COLMAP, REALITYSCAN = 0, 1, 2
 MATCHING = ["Auto (sequential for video, exhaustive for photos)", "Sequential (video frames)",
             "Exhaustive (any photos, slow)"]
+INPUT_LABEL = {
+    OSV360: "2. Input: one .osv / 360 .mp4, or a folder of them",
+    VIDEO: "2. Input: one video, or a folder of videos",
+    PHOTOS: "2. Input: folder of photos",
+    DATASET: "2. Input: dataset folder (with images and sparse\\0)",
+}
+TOOL_KEYS = ["ffmpeg", "osvtool", "colmap", "glomap", "realityscan"]
+PATH_COLOR = (1.0, 0.6, 0.2, 1.0)  # same orange SplatReady uses for chosen paths
 GREEN, AMBER, RED, GREY = (0.4, 0.85, 0.5, 1), (0.95, 0.75, 0.3, 1), (0.95, 0.4, 0.4, 1), (0.7, 0.7, 0.7, 1)
 COLORS = {"error": RED, "warn": AMBER, "info": GREY}
+DEFAULTS = {"source_kind": OSV360, "source": "", "output": "", "fps": 2.0, "colmap": "", "ffmpeg": "",
+            "fisheye": False, "single_camera": True, "threshold": 0.4,
+            # alignment
+            "method": GLOMAP, "glomap": "", "realityscan": "", "matching": 0, "loop_detection": True,
+            "max_frames": 500,
+            # 360 / .osv
+            "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
+            "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
+            "nadir": 40.0, "align360": True}
+
+
+def load_settings(path: Path | None = None) -> dict:
+    s = dict(DEFAULTS)
+    try:
+        s.update(json.loads((path or SETTINGS).read_text()))
+    except Exception:
+        pass
+    if s.get("source_kind") not in tl.MODE_ORDER:
+        s["source_kind"] = OSV360
+    if s.get("method") not in (GLOMAP, COLMAP, REALITYSCAN):
+        s["method"] = GLOMAP
+    return s
 
 
 class MainPanel(lf.ui.Panel):
@@ -34,45 +69,125 @@ class MainPanel(lf.ui.Panel):
     update_interval_ms = 250
 
     def __init__(self):
-        self.s = {"source_kind": 0, "source": "", "output": "", "fps": 2.0, "colmap": "", "ffmpeg": "",
-                  "fisheye": False, "single_camera": True, "threshold": 0.4,
-                  # alignment
-                  "method": GLOMAP, "glomap": "", "realityscan": "", "matching": 0, "loop_detection": True,
-                  "max_frames": 500,
-                  # 360 / .osv
-                  "osvtool": "", "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0,
-                  "view_size": 1600, "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0,
-                  "nadir": 40.0, "align360": True}
-        try:
-            self.s.update(json.loads(SETTINGS.read_text()))
-        except Exception:
-            pass
-        self.s["colmap"] = self.s["colmap"] or pl.find_colmap()
-        self.s["ffmpeg"] = self.s["ffmpeg"] or pl.find_ffmpeg()
-        self.s["osvtool"] = self.s["osvtool"] or osv.find_osvtool()
-        self.s["glomap"] = self.s["glomap"] or pl.find_glomap()
-        self.s["realityscan"] = self.s["realityscan"] or pl.find_realityscan()
+        self.s = load_settings()
+        self._saved = dict(self.s)
+        self._saved_at = 0.0
         self._colmap_probe: tuple[str, pl.ColmapInfo | None] = ("", None)
         self._lock = threading.Lock()
         self._log: list[str] = []
+        self._log_total = 0  # lines ever logged, to scroll the log box only when something new arrives
+        self._log_seen = 0
         self._status, self._progress, self._busy = "Idle", 0.0, False
         self._runner: pl.Runner | None = None
         self._info: cm.DatasetInfo | None = None
         self._scores: list[q.ImageScore] = []
         self._dataset: Path | None = None
+        self._problems: tuple[list[str], list[str]] = ([], [])
+        self._problems_at = 0.0
+        self._detecting = False
+        self._detect_tools()
 
-    # ---- helpers -------------------------------------------------------------------------
+    # ---- settings and tools ------------------------------------------------------------------
     def _save(self):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps(self.s, indent=1))
+            self._saved = dict(self.s)
+            self._saved_at = time.monotonic()
         except Exception:
             pass
 
+    def _autosave(self):
+        """Remember paths and settings between sessions; at most once a second while sliders move."""
+        if self.s != self._saved and time.monotonic() - self._saved_at > 1.0:
+            self._save()
+
+    def _detect_tools(self):
+        """Find missing tools in the background (globbing install folders can take a moment).
+
+        A saved or browsed path is kept while the file still exists."""
+        if self._detecting:
+            return
+        self._detecting = True
+
+        def run():
+            try:
+                for key in TOOL_KEYS:
+                    self.s[key] = tl.resolve(self.s.get(key, ""), key)
+            finally:
+                self._detecting = False
+                self._problems_at = 0.0
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _tool_paths(self) -> dict[str, str]:
+        return {k: self.s.get(k, "") for k in TOOL_KEYS}
+
+    def _run_problems(self) -> tuple[list[str], list[str]]:
+        if time.monotonic() - self._problems_at > 1.0:
+            self._problems = tl.run_problems(self.s, self._tool_paths())
+            self._problems_at = time.monotonic()
+        return self._problems
+
+    # ---- dialogs ---------------------------------------------------------------------------
+    @staticmethod
+    def _start_dir(path: str) -> str:
+        if not path:
+            return ""
+        return path if os.path.isdir(path) else os.path.dirname(path)
+
+    @staticmethod
+    def _pick_folder(title: str, current: str = "") -> str:
+        start = MainPanel._start_dir(current)
+        try:
+            return lf.ui.open_folder_dialog(title=title, start_dir=start) or ""
+        except TypeError:  # older LichtFeld: title only, as SplatReady calls it
+            return lf.ui.open_folder_dialog(title=title) or ""
+
+    @staticmethod
+    def _pick_file(title: str, file_filter: str, current: str = "") -> str:
+        start = MainPanel._start_dir(current)
+        path = dialogs.browse_file(title, file_filter, start)
+        if path is None:  # no PowerShell / zenity: use LichtFeld's own file picker
+            fallback = getattr(lf.ui, "open_file_dialog", None)
+            path = fallback(start) if fallback else ""
+        return path or ""
+
+    def _browse_input_file(self):
+        if self.s["source_kind"] == VIDEO:
+            path = lf.ui.open_video_file_dialog()
+        else:
+            path = self._pick_file("Select a .osv or 360 video", dialogs.VIDEO360_FILTER, self.s["source"])
+        if path:
+            self.s["source"] = path
+            self._problems_at = 0.0
+
+    def _browse_input_folder(self):
+        titles = {OSV360: "Select folder of .osv / 360 videos", VIDEO: "Select folder of videos",
+                  PHOTOS: "Select folder of photos", DATASET: "Select dataset folder"}
+        path = self._pick_folder(titles[self.s["source_kind"]], self.s["source"])
+        if path:
+            self.s["source"] = path
+            self._problems_at = 0.0
+
+    def _browse_output(self):
+        path = self._pick_folder("Select output folder", self.s["output"] or self._start_dir(self.s["source"]))
+        if path:
+            self.s["output"] = path
+            self._problems_at = 0.0
+
+    def _browse_tool(self, key: str):
+        path = self._pick_file(f"Select {tl.TOOLS[key].label}", dialogs.EXE_FILTER, self.s.get(key, ""))
+        if path:
+            self.s[key] = path
+            self._problems_at = 0.0
+
+    # ---- helpers -------------------------------------------------------------------------
     def log(self, msg: str):
         with self._lock:
             self._log.append(msg)
             self._log = self._log[-200:]
+            self._log_total += 1
 
     def _set(self, status=None, progress=None):
         if status is not None:
@@ -139,8 +254,8 @@ class MainPanel(lf.ui.Panel):
                 self.log("Note: RealityScan headless is not given the masks; they are only used by COLMAP/GLOMAP.")
             return pl.align_realityscan(r, s["realityscan"], images, out / "colmap", on_step=step)
         if not s["colmap"]:
-            raise RuntimeError("COLMAP not found. Set colmap.exe (CUDA build from github.com/colmap/colmap/releases). "
-                               "GLOMAP also runs through COLMAP 4.0+.")
+            raise RuntimeError("COLMAP not found. Get the CUDA build from github.com/colmap/colmap/releases and pick "
+                               "bin\\colmap.exe under Advanced > Tool paths. GLOMAP also runs through COLMAP 4.0+.")
         method = "glomap" if s["method"] == GLOMAP else "colmap"
         return pl.align_colmap(r, s["colmap"], images, out / "colmap", matcher=self._matcher(video),
                                method=method, glomap=s["glomap"], loop_detection=s["loop_detection"],
@@ -176,7 +291,7 @@ class MainPanel(lf.ui.Panel):
         """.osv -> OpenOSV equirect .mp4 (skipped for equirect video) -> pinhole views (+ masks) -> COLMAP -> check."""
         s = self.s
         if not s["ffmpeg"]:
-            raise RuntimeError("FFmpeg not found. Set the ffmpeg.exe path (winget install Gyan.FFmpeg).")
+            raise RuntimeError("FFmpeg not found. Run: winget install Gyan.FFmpeg, or pick ffmpeg.exe under Advanced > Tool paths.")
         clips = osv.inputs_360(Path(s["source"]))
         if not clips:
             raise RuntimeError("No .osv or video files in that folder.")
@@ -210,7 +325,7 @@ class MainPanel(lf.ui.Panel):
         if not s["align360"]:
             self._info, self._scores, self._dataset = None, [], None
             self.log(f"Images ready: {images}" + (f" (masks: {masks})" if s["mask"] else ""))
-            self.log("Align them yourself, export COLMAP text, then load it with the first source type.")
+            self.log("Align them yourself, export COLMAP text, then check it with the Already aligned dataset mode.")
             return
         f = spec.focal()
         self._dataset = self._align(
@@ -230,7 +345,7 @@ class MainPanel(lf.ui.Panel):
         images = Path(self.s["source"])
         if kind == 1:
             if not self.s["ffmpeg"]:
-                raise RuntimeError("FFmpeg not found. Set its path.")
+                raise RuntimeError("FFmpeg not found. Run: winget install Gyan.FFmpeg, or pick ffmpeg.exe under Advanced > Tool paths.")
             self._set("Extracting frames", 0.02)
             images = out / "frames"
             if images.exists():  # old frames from a run at another fps must not mix in
@@ -252,146 +367,142 @@ class MainPanel(lf.ui.Panel):
         lf.ui.schedule_on_ui_thread(lambda: lf.load_file(path, is_dataset=True))
         self.log(f"Importing {path}")
 
-    # ---- UI -------------------------------------------------------------------------------
+    # ---- UI: main flow ----------------------------------------------------------------------
+    @staticmethod
+    def _path_label(ui, path: str, placeholder: str = "Nothing selected"):
+        if path:
+            ui.text_colored(path, PATH_COLOR)
+        else:
+            ui.text_disabled(placeholder)
+
     def draw(self, ui):
         s = self.s
         busy = self._busy
-        ui.heading("Splatrail Prep")
-        ui.text_disabled("Get a dataset ready for training: source, align, quality check, import.")
-        ui.separator()
+        scale = ui.get_dpi_scale()
+        btn = (60 * scale, 0)
 
-        # 1. Source
-        ui.label("1. Source")
-        ch, s["source_kind"] = ui.combo("Type", s["source_kind"], SOURCES)
+        # 1. Mode
+        ui.label("1. Mode")
+        idx = tl.MODE_ORDER.index(s["source_kind"])
+        changed, idx = ui.combo("##sp_mode", idx, [tl.MODE_LABELS[k] for k in tl.MODE_ORDER])
+        if changed:
+            s["source_kind"] = tl.MODE_ORDER[idx]
+            self._problems_at = 0.0
         kind = s["source_kind"]
-        file_mode = kind == 1
-        ch2, s["source"] = ui.path_input("Input", s["source"], folder_mode=True, dialog_title="Select input folder")
-        if kind == 1:
-            if ui.small_button("Pick a video file..."):
-                v = lf.ui.open_video_file_dialog()
-                if v:
-                    s["source"] = v
-            _, s["fps"] = ui.slider_float("Frames per second", s["fps"], 0.2, 10.0)
-            ui.text_disabled("Walking video: 1-3 fps. Fast drone: 0.5-1.")
-        if kind == OSV360:
-            if ui.small_button("Pick one .osv or video file..."):
-                pick = getattr(lf.ui, "open_file_dialog", None) or lf.ui.open_video_file_dialog
-                v = pick()
-                if v:
-                    s["source"] = v
-            ui.text_disabled("Or set Input to a folder: every .osv / .mp4 in it is used.")
-            _, s["fps"] = ui.slider_float("Frames per second", s["fps"], 0.2, 5.0)
-            ui.text_disabled("Each frame gives several views. Walking: 0.5-1.5 fps.")
-        if kind in (1, 2, OSV360):
-            _, s["output"] = ui.path_input("Output folder", s["output"], folder_mode=True)
+
+        # 2. Input
+        ui.label(INPUT_LABEL[kind])
+        if kind in (OSV360, VIDEO):
+            if ui.button("File##sp_in_file", btn):
+                self._browse_input_file()
+            ui.same_line()
+            if ui.button("Folder##sp_in_folder", btn):
+                self._browse_input_folder()
+        elif ui.button("Browse##sp_in_folder", btn):
+            self._browse_input_folder()
+        self._path_label(ui, s["source"])
+
+        if kind != DATASET:
+            # 3. Output
+            ui.label("3. Output folder")
+            if ui.button("Browse##sp_out", btn):
+                self._browse_output()
+            self._path_label(ui, s["output"])
+
+            # 4. Alignment
+            ui.label("4. Alignment")
+            _, s["method"] = ui.combo("##sp_method", s["method"], tl.METHOD_LABELS)
+            if kind == OSV360 and not s["align360"]:
+                ui.text_disabled("Off: stops after cutting views (see Flat views and masks).")
+
+        # 5. Run
+        ui.spacing()
+        todo, missing = self._run_problems()
+        for line in missing:
+            ui.text_colored(line, AMBER)
+        for line in todo:
+            ui.text_disabled(line)
+        if busy:
+            ui.begin_disabled()
+            ui.button("Running...##sp_run", (-1, 32 * scale))
+            ui.end_disabled()
+            if ui.button_styled("Cancel##sp_cancel", "error", (-1, 0)) and self._runner:
+                self._runner.cancel()
+        else:
+            label = "Check Dataset" if kind == DATASET else "Run Pipeline"
+            if ui.button_styled(f"{label}##sp_run", "primary", (-1, 32 * scale)):
+                self._save()
+                self._start(self._job_check if kind == DATASET else self._job_prepare)
+        if busy or self._status != "Idle":
+            ui.progress_bar(self._progress, self._status)
+        if not busy and self._info and self._info.ok:
+            if ui.button_styled("Import into LichtFeld##sp_import", "success", (-1, 28 * scale)):
+                self._import()
+
+        # Log, right under Run
+        if ui.collapsing_header("Log##sp_log", default_open=True):
+            with self._lock:
+                lines = self._log[-100:]
+                total = self._log_total
+            if lines:
+                ui.begin_child("sp_log_scroll", (0, 200 * scale), border=True)
+                for line in lines:
+                    ui.text_wrapped(line)
+                if total != self._log_seen:  # follow new output, but let the user scroll back otherwise
+                    ui.set_scroll_here_y(1.0)
+                    self._log_seen = total
+                ui.end_child()
+            else:
+                ui.text_disabled("No log output yet.")
+
+        if self._info and ui.collapsing_header("Check results##sp_results", default_open=True):
+            self._draw_report(ui, busy)
+
+        # Advanced: everything else, collapsed until needed.
+        ui.spacing()
+        ui.separator()
+        ui.text_disabled("Advanced (the defaults are fine to start)")
+        self._draw_advanced(ui, kind, btn)
+        self._autosave()
+
+    # ---- UI: advanced sections -------------------------------------------------------------
+    def _draw_advanced(self, ui, kind, btn):
+        s = self.s
+        if kind in (VIDEO, OSV360) and ui.collapsing_header("Frames##sp_frames"):
+            hi = 10.0 if kind == VIDEO else 5.0
+            _, s["fps"] = ui.slider_float("Frames per second", float(s["fps"]), 0.2, hi)
+            ui.text_disabled("Walking video: 1-3 fps. Fast drone: 0.5-1." if kind == VIDEO else
+                             "Each frame gives several views. Walking: 0.5-1.5 fps.")
+            _, s["max_frames"] = ui.slider_int("Max frames (0 = no cap)", int(s["max_frames"]), 0, 2000)
+            ui.text_disabled("Extra frames are dropped evenly after extraction. 300-600 is plenty for most scenes.")
 
         if kind == OSV360:
-            self._draw_360(ui)
+            if ui.collapsing_header("360 stitching (.osv only)##sp_stitch"):
+                _, s["osv_stab"] = ui.combo("Stabilisation", s["osv_stab"], osv.STAB_MODES)
+                ui.text_disabled("off keeps you and the pole in the same spot, so the masks line up. Stitched "
+                                 "videos are kept in output\\stitched and reused next run.")
+                _, s["osv_extra"] = ui.input_text("Extra osvtool args", s["osv_extra"])
+            if ui.collapsing_header("Flat views and masks##sp_views"):
+                self._draw_views(ui)
 
-        # 2. Align
-        if kind in (1, 2) or (kind == OSV360 and s["align360"]):
-            ui.separator()
-            ui.label("2. Align")
-            if kind == 1:
-                _, s["ffmpeg"] = ui.path_input("ffmpeg.exe", s["ffmpeg"], folder_mode=False)
-            if kind in (1, OSV360):
-                _, s["max_frames"] = ui.slider_int("Max frames (0 = no cap)", int(s["max_frames"]), 0, 2000)
-                ui.text_disabled("Extra frames are dropped evenly after extraction. 300-600 is plenty for most scenes.")
-            _, s["method"] = ui.combo("Method", s["method"], METHODS)
+        if kind != DATASET and ui.collapsing_header("Alignment settings##sp_align"):
             if s["method"] == REALITYSCAN:
-                self._draw_realityscan(ui)
+                ui.text_disabled("Runs RealityScan headless like SplatReady: align, keep the largest component, "
+                                 "export registration and undistorted images into output\\colmap\\undistorted.")
+                if kind == OSV360 and s["mask"]:
+                    ui.text_disabled("RealityScan is not given the operator masks; only COLMAP/GLOMAP use them.")
             else:
                 self._draw_colmap(ui, kind)
 
-        # 3. Check
-        ui.separator()
-        ui.label("3. Quality check")
-        _, s["threshold"] = ui.slider_float("Blur sensitivity", s["threshold"], 0.1, 0.8)
-        ui.text_disabled("Flags images sharper-than-this fraction of the median. Higher flags more.")
+        if ui.collapsing_header("Quality check##sp_quality"):
+            _, s["threshold"] = ui.slider_float("Blur sensitivity", float(s["threshold"]), 0.1, 0.8)
+            ui.text_disabled("Flags images sharper-than-this fraction of the median. Higher flags more.")
 
-        ui.separator()
-        ui.begin_disabled(busy)
-        if kind == 0:
-            if ui.button_styled("Check dataset", "primary"):
-                self._save()
-                self._start(self._job_check)
-        else:
-            if ui.button_styled("Prepare dataset (extract, align, check)", "primary"):
-                self._save()
-                self._start(self._job_prepare)
-        ui.end_disabled()
-        if busy:
-            ui.same_line()
-            if ui.button_styled("Cancel", "error") and self._runner:
-                self._runner.cancel()
+        if ui.collapsing_header("Tool paths##sp_tools"):
+            self._draw_tools(ui, kind, btn)
 
-        ui.progress_bar(self._progress, self._status)
-        self._draw_report(ui, busy)
-
-        if self._info and self._info.ok:
-            ui.separator()
-            if ui.button_styled("Import into LichtFeld", "success"):
-                self._import()
-
-        if ui.collapsing_header("Log"):
-            with self._lock:
-                lines = self._log[-40:]
-            for line in lines:
-                ui.text_wrapped(line)
-
-    def _draw_colmap(self, ui, kind):
+    def _draw_views(self, ui):
         s = self.s
-        _, s["colmap"] = ui.path_input("colmap.exe", s["colmap"], folder_mode=False)
-        self._probe_colmap()
-        info = self._colmap_probe[1]
-        if not s["colmap"]:
-            ui.text_colored("colmap.exe not found: get the CUDA build from github.com/colmap/colmap/releases.", RED)
-        elif info and info.gpu is False:
-            ui.text_colored(info.describe() + ". Use the CUDA build for GPU SIFT.", AMBER)
-        if s["method"] == GLOMAP:
-            if info and info.has_global_mapper:
-                ui.text_colored(f"{info.describe()}: GLOMAP is built in (global_mapper). glomap.exe not needed.", GREEN)
-            elif info and info.version:
-                ui.text_colored(f"{info.describe()} has no built-in GLOMAP (needs 4.0+). Update COLMAP, or set "
-                                "glomap.exe below. Without either, the classic mapper runs.", AMBER)
-            if not (info and info.has_global_mapper):
-                _, s["glomap"] = ui.path_input("glomap.exe (only for COLMAP 3.x)", s["glomap"], folder_mode=False)
-            ui.text_disabled("Global SfM: one solve for all cameras instead of adding them one by one. Usually "
-                             "10x+ faster than classic. If it fails, the classic mapper runs on the same matches.")
-        _, s["matching"] = ui.combo("Matching", s["matching"], MATCHING)
-        if self._matcher(kind in (1, OSV360)) == "sequential":
-            _, s["loop_detection"] = ui.checkbox("Loop detection (COLMAP 4.0+)", s["loop_detection"])
-            ui.text_disabled("Also matches frames that revisit an earlier spot. First run downloads a vocab tree.")
-        if kind == OSV360:
-            ui.text_disabled("Sequential is much faster for 360 (views x frames adds up). Exhaustive under ~500 images.")
-        else:
-            _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
-            _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
-
-    def _draw_realityscan(self, ui):
-        s = self.s
-        _, s["realityscan"] = ui.path_input("RealityScan.exe", s["realityscan"], folder_mode=False)
-        if not s["realityscan"]:
-            ui.text_colored("RealityScan.exe not found: install RealityScan from the Epic Games Launcher "
-                            "(default C:\\Program Files\\Epic Games\\RealityScan_2.0).", AMBER)
-        ui.text_disabled("Runs RealityScan headless like SplatReady: align, keep the largest component, export "
-                         "registration and undistorted images into output\\colmap\\undistorted.")
-
-    def _draw_360(self, ui):
-        s = self.s
-        ui.separator()
-        ui.label("360 stitching (OpenOSV, for .osv only)")
-        _, s["osvtool"] = ui.path_input("osvtool.exe", s["osvtool"], folder_mode=False)
-        if not s["osvtool"]:
-            ui.text_colored("osvtool.exe not found: get OpenOSV from github.com/Kemerd/OpenOSV/releases and "
-                            "point this at cli\\osvtool.exe. Equirect .mp4 still works without it.", AMBER)
-        _, s["ffmpeg"] = ui.path_input("ffmpeg.exe", s["ffmpeg"], folder_mode=False)
-        _, s["osv_stab"] = ui.combo("Stabilisation", s["osv_stab"], osv.STAB_MODES)
-        ui.text_disabled("off keeps you and the pole in the same spot, so the masks line up. Stitched videos are "
-                         "kept in output\\stitched and reused next run.")
-        _, s["osv_extra"] = ui.input_text("Extra osvtool args", s["osv_extra"])
-        ui.separator()
-        ui.label("Equirect to flat views")
         _, s["views"] = ui.slider_int("Views per frame", int(s["views"]), 3, 12)
         _, s["view_fov"] = ui.slider_float("View FOV (deg)", float(s["view_fov"]), 60.0, 120.0)
         _, s["view_pitch"] = ui.slider_float("View pitch (deg)", float(s["view_pitch"]), -30.0, 30.0)
@@ -403,7 +514,63 @@ class MainPanel(lf.ui.Panel):
             _, s["op_yaw"] = ui.slider_float("Operator yaw (deg)", float(s["op_yaw"]), -180.0, 180.0)
             _, s["op_width"] = ui.slider_float("Operator width (deg)", float(s["op_width"]), 20.0, 140.0)
             _, s["nadir"] = ui.slider_float("Mask below horizon (deg)", float(s["nadir"]), 10.0, 80.0)
-        _, s["align360"] = ui.checkbox("Align (untick to stop at images)", s["align360"])
+        _, s["align360"] = ui.checkbox("Align after cutting views", s["align360"])
+        ui.text_disabled("Untick to stop at images and masks, e.g. to align them in another tool.")
+
+    def _draw_colmap(self, ui, kind):
+        s = self.s
+        self._probe_colmap()
+        info = self._colmap_probe[1]
+        if s["method"] == GLOMAP:
+            ui.text_disabled("Global SfM: one solve for all cameras instead of adding them one by one. Usually "
+                             "10x+ faster than classic. If it fails, the classic mapper runs on the same matches.")
+            if info and info.version and not info.has_global_mapper:
+                ui.text_colored(f"{info.describe()} has no built-in GLOMAP (needs 4.0+). Update COLMAP, or set "
+                                "glomap.exe under Tool paths. Without either, the classic mapper runs.", AMBER)
+        _, s["matching"] = ui.combo("Matching", s["matching"], MATCHING)
+        if self._matcher(kind in (VIDEO, OSV360)) == "sequential":
+            _, s["loop_detection"] = ui.checkbox("Loop detection (COLMAP 4.0+)", s["loop_detection"])
+            ui.text_disabled("Also matches frames that revisit an earlier spot. First run downloads a vocab tree.")
+        if kind == OSV360:
+            ui.text_disabled("Sequential is much faster for 360 (views x frames adds up). Exhaustive under ~500 images.")
+        else:
+            _, s["single_camera"] = ui.checkbox("One camera for all images", s["single_camera"])
+            _, s["fisheye"] = ui.checkbox("Fisheye lens", s["fisheye"])
+
+    def _draw_tools(self, ui, kind, btn):
+        s = self.s
+        if self._detecting:
+            ui.text_disabled("Looking for tools...")
+        need = set(tl.needed_tools(kind, s["method"], has_osv=kind == OSV360 and tl.input_has_osv(s["source"]),
+                                   align=s["align360"]))
+        self._probe_colmap()
+        info = self._colmap_probe[1]
+        for key in TOOL_KEYS:
+            if key == "glomap" and (s["method"] != GLOMAP or (info and info.has_global_mapper)):
+                continue
+            t = tl.TOOLS[key]
+            ui.label(t.label)
+            if ui.button(f"Browse##sp_tool_{key}", btn):
+                self._browse_tool(key)
+            path = s.get(key, "")
+            if tl.is_usable(path):
+                ui.text_colored(path, PATH_COLOR)
+                if key == "colmap" and info:
+                    if info.has_global_mapper:
+                        ui.text_colored(f"{info.describe()}: GLOMAP built in, glomap.exe not needed.", GREEN)
+                    elif info.gpu is False:
+                        ui.text_colored(info.describe() + ". Use the CUDA build for GPU SIFT.", AMBER)
+            elif key in need and not self._detecting:
+                ui.text_colored(("Not found at " + path + ". " if path else "Not found. ") + t.install + ".", RED)
+            else:
+                ui.text_disabled(("Not found. " if not self._detecting else "") + t.install + ".")
+        ui.spacing()
+        ui.begin_disabled(self._detecting)
+        if ui.button("Detect again##sp_detect", (-1, 0)):
+            self._detect_tools()
+        ui.end_disabled()
+        ui.text_disabled("Looks on PATH, in SplatReady's saved paths, and in Downloads, Desktop, C:\\ and "
+                         "Program Files. A path you pick with Browse is kept while the file exists.")
 
     def _draw_report(self, ui, busy):
         info = self._info

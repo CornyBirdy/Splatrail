@@ -1,0 +1,280 @@
+"""Smoke tests for the panel and tool detection, with a fake `lichtfeld` module.
+
+These check the panel's logic (which widgets show for each mode, what Browse and Run do, settings
+saving). They cannot show how it looks: that needs LichtFeld Studio itself.
+"""
+import importlib
+import json
+import os
+import stat
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from core import dialogs, tools as tl  # noqa: E402
+
+
+class FakeUI:
+    """Records every widget call. Buttons in `press` return True once; headers open if `open_all`."""
+
+    def __init__(self, press=(), open_all=False):
+        self.calls, self.press, self.open_all = [], set(press), open_all
+
+    def labels(self):
+        return [a[0] for n, a in self.calls if a and isinstance(a[0], str)]
+
+    def __getattr__(self, name):
+        def widget(*a, **kw):
+            self.calls.append((name, a))
+            if name in ("button", "button_styled", "small_button"):
+                key = a[0].split("##")[-1]
+                if key in self.press:
+                    self.press.discard(key)
+                    return True
+                return False
+            if name == "collapsing_header":
+                return self.open_all or kw.get("default_open", False) or (len(a) > 1 and a[1])
+            if name in ("combo", "slider_float", "slider_int", "checkbox", "input_text"):
+                return False, a[1]
+            if name == "get_dpi_scale":
+                return 1.0
+            if name == "begin_child":
+                return True
+            return None
+        return widget
+
+
+def fake_lichtfeld(dialog_results):
+    lf = types.ModuleType("lichtfeld")
+    ui = types.SimpleNamespace(
+        Panel=object, PanelSpace=types.SimpleNamespace(MAIN_PANEL_TAB=1),
+        open_folder_dialog=lambda title="", start_dir="": dialog_results.get("folder", ""),
+        open_video_file_dialog=lambda: dialog_results.get("video", ""),
+        open_file_dialog=lambda start_dir="": dialog_results.get("file", ""),
+        schedule_on_ui_thread=lambda f: f())
+    lf.ui = ui
+    lf.load_file = lambda *a, **k: dialog_results.setdefault("loaded", a)
+    lf.log = types.SimpleNamespace(info=lambda *a: None)
+    lf.register_class = lf.unregister_class = lambda c: None
+    return lf
+
+
+class PanelTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        (self.d / "pkg").mkdir()
+        os.symlink(REPO, self.d / "pkg" / "splatrail_prep")
+        sys.path.insert(0, str(self.d / "pkg"))
+        self.dialog = {}
+        sys.modules["lichtfeld"] = fake_lichtfeld(self.dialog)
+        for m in [m for m in sys.modules if m.startswith("splatrail_prep")]:
+            del sys.modules[m]
+        self.mp = importlib.import_module("splatrail_prep.panels.main_panel")
+        self.mp.SETTINGS = self.d / "settings.json"
+        self.mp.tl.detect = lambda key, **kw: ""  # don't search this machine
+        self.mp.dialogs.browse_file = lambda title, f="", start="": self.dialog.get("file", "")
+
+    def tearDown(self):
+        sys.path.remove(str(self.d / "pkg"))
+        sys.modules.pop("lichtfeld", None)
+        self.tmp.cleanup()
+
+    def panel(self, **settings):
+        self.mp.SETTINGS.write_text(json.dumps(settings))
+        p = self.mp.MainPanel()
+        while p._detecting:
+            pass
+        p._start = lambda fn: setattr(p, "started", fn.__name__)
+        return p
+
+    def test_main_flow_order_and_advanced_collapsed(self):
+        p = self.panel()
+        ui = FakeUI()
+        p.draw(ui)
+        labels = ui.labels()
+        order = ["1. Mode", "##sp_mode", self.mp.INPUT_LABEL[tl.OSV360],
+                 "File##sp_in_file", "Folder##sp_in_folder", "3. Output folder", "Browse##sp_out",
+                 "4. Alignment", "##sp_method", "Run Pipeline##sp_run", "Log##sp_log"]
+        pos = [labels.index(x) for x in order]
+        self.assertEqual(pos, sorted(pos), labels)
+        # Advanced widgets are not drawn while their sections are collapsed.
+        for hidden in ("Frames per second", "Views per frame", "Blur sensitivity", "Matching",
+                       "Browse##sp_tool_colmap"):
+            self.assertNotIn(hidden, labels)
+        for header in ("Frames##sp_frames", "360 stitching (.osv only)##sp_stitch", "Flat views and masks##sp_views",
+                       "Alignment settings##sp_align", "Quality check##sp_quality", "Tool paths##sp_tools"):
+            self.assertIn(header, labels)
+
+    def test_every_mode_draws_with_all_sections_open(self):
+        for kind in tl.MODE_ORDER:
+            for method in (tl.GLOMAP, tl.COLMAP, tl.REALITYSCAN):
+                p = self.panel(source_kind=kind, method=method)
+                ui = FakeUI(open_all=True)
+                p.draw(ui)
+                labels = ui.labels()
+                self.assertIn("Browse##sp_tool_ffmpeg", labels)
+                if kind == tl.DATASET:
+                    self.assertNotIn("Browse##sp_out", labels)
+                    self.assertIn("Check Dataset##sp_run", labels)
+                    self.assertNotIn("##sp_method", labels)
+                if kind == tl.OSV360:
+                    self.assertIn("Views per frame", labels)
+                if kind == tl.PHOTOS:
+                    self.assertNotIn("File##sp_in_file", labels)
+                    self.assertNotIn("Frames per second", labels)
+
+    def test_browse_buttons_set_paths(self):
+        clip = self.d / "a.osv"
+        clip.write_bytes(b"x")
+        self.dialog.update(file=str(clip), folder=str(self.d), video=str(self.d / "v.mp4"))
+        p = self.panel(source_kind=tl.OSV360)
+        p.draw(FakeUI(press={"sp_in_file", "sp_out"}))
+        self.assertEqual(p.s["source"], str(clip))
+        self.assertEqual(p.s["output"], str(self.d))
+        p.s["source_kind"] = tl.VIDEO
+        p.draw(FakeUI(press={"sp_in_file"}))
+        self.assertEqual(p.s["source"], str(self.d / "v.mp4"))  # LichtFeld's own video dialog
+        exe = self.d / "colmap.exe"
+        exe.write_text("")
+        self.dialog["file"] = str(exe)
+        p.draw(FakeUI(press={"sp_tool_colmap"}, open_all=True))
+        self.assertEqual(p.s["colmap"], str(exe))
+
+    def test_cancelled_dialog_keeps_path(self):
+        p = self.panel(source_kind=tl.PHOTOS, source="/keep/me")
+        p.draw(FakeUI(press={"sp_in_folder"}))
+        self.assertEqual(p.s["source"], "/keep/me")
+
+    def test_run_starts_right_job_and_saves(self):
+        p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d / "out"))
+        p.draw(FakeUI(press={"sp_run"}))
+        self.assertEqual(p.started, "_job_prepare")
+        saved = json.loads(self.mp.SETTINGS.read_text())
+        self.assertEqual(saved["source_kind"], tl.PHOTOS)
+        p = self.panel(source_kind=tl.DATASET, source=str(self.d))
+        p.draw(FakeUI(press={"sp_run"}))
+        self.assertEqual(p.started, "_job_check")
+
+    def test_settings_autosave(self):
+        p = self.panel()
+        p._saved_at = 0
+        p.s["fps"] = 0.7
+        p.draw(FakeUI())
+        self.assertEqual(json.loads(self.mp.SETTINGS.read_text())["fps"], 0.7)
+
+    def test_missing_tool_warning_near_run(self):
+        p = self.panel(source_kind=tl.PHOTOS, source=str(self.d), output=str(self.d), method=tl.GLOMAP)
+        ui = FakeUI()
+        p.draw(ui)
+        warnings = [a[0] for n, a in ui.calls if n == "text_colored"]
+        self.assertTrue(any(w.startswith("COLMAP not found") for w in warnings), warnings)
+        labels = ui.labels()
+        self.assertLess(labels.index(warnings[0]), labels.index("Run Pipeline##sp_run"))
+
+    def test_old_settings_file_still_loads(self):
+        p = self.panel(source_kind=3, method=2, fps=1.0, osvtool="C:/gone/osvtool.exe")
+        self.assertEqual((p.s["source_kind"], p.s["method"], p.s["fps"]), (tl.OSV360, tl.REALITYSCAN, 1.0))
+        self.assertEqual(p.s["osvtool"], "")  # path no longer exists, detection found nothing
+        p = self.panel(source_kind=99, method=7)
+        self.assertEqual((p.s["source_kind"], p.s["method"]), (tl.OSV360, tl.GLOMAP))
+
+
+class ToolsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.home, self.drive = self.d / "home", self.d / "C"
+        self.home.mkdir()
+        self.drive.mkdir()
+        self.old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(self.d / "empty")
+
+    def tearDown(self):
+        os.environ["PATH"] = self.old_path
+        self.tmp.cleanup()
+
+    def touch(self, p: Path) -> str:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+        return str(p)
+
+    def detect(self, key, **kw):
+        return tl.detect(key, home=self.home, drive=self.drive,
+                         splatready_config=kw.get("cfg", self.d / "no.json"))
+
+    def test_finds_unzipped_releases(self):
+        self.assertEqual(self.detect("colmap"), "")
+        c = self.touch(self.home / "Downloads" / "colmap-x64-windows-cuda" / "bin" / "colmap.exe")
+        self.assertEqual(self.detect("colmap"), c)
+        o = self.touch(self.home / "Downloads" / "OpenOSV-v1.2-win64" / "OpenOSV" / "cli" / "osvtool.exe")
+        self.assertEqual(self.detect("osvtool"), o)
+        o2 = self.touch(self.drive / "Tools" / "OpenOSV" / "cli" / "osvtool.exe")
+        self.assertIn(self.detect("osvtool"), (o, o2))
+        r = self.touch(self.drive / "Program Files" / "Epic Games" / "RealityScan_2.5" / "RealityScan.exe")
+        self.assertEqual(self.detect("realityscan"), r)
+        f = self.touch(self.home / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages" /
+                       "Gyan.FFmpeg_x" / "ffmpeg-8.0-full_build" / "bin" / "ffmpeg.exe")
+        self.assertEqual(self.detect("ffmpeg"), f)
+
+    def test_reuses_splatready_paths(self):
+        c = self.touch(self.d / "somewhere" / "colmap.exe")
+        cfg = self.d / "sr.json"
+        cfg.write_text(json.dumps({"colmap_exe_path": c, "realityscan_exe_path": str(self.d / "gone.exe")}))
+        self.assertEqual(self.detect("colmap", cfg=cfg), c)
+        self.assertEqual(self.detect("realityscan", cfg=cfg), "")
+
+    def test_path_wins(self):
+        exe = self.touch(self.d / "bin" / "colmap")
+        os.environ["PATH"] = str(self.d / "bin")
+        self.assertEqual(self.detect("colmap"), exe)
+
+    def test_resolve_keeps_existing(self):
+        exe = self.touch(self.d / "mine" / "colmap.exe")
+        self.assertEqual(tl.resolve(exe, "colmap", home=self.home, drive=self.drive), exe)
+        self.assertEqual(tl.resolve(str(self.d / "gone.exe"), "colmap", home=self.home, drive=self.drive), "")
+
+    def test_needed_tools(self):
+        n = tl.needed_tools
+        self.assertEqual(n(tl.DATASET, tl.GLOMAP, has_osv=False), [])
+        self.assertEqual(n(tl.PHOTOS, tl.GLOMAP, has_osv=False), ["colmap"])
+        self.assertEqual(n(tl.PHOTOS, tl.COLMAP, has_osv=False), ["colmap"])
+        self.assertEqual(n(tl.PHOTOS, tl.REALITYSCAN, has_osv=False), ["realityscan"])
+        self.assertEqual(n(tl.VIDEO, tl.GLOMAP, has_osv=False), ["ffmpeg", "colmap"])
+        self.assertEqual(n(tl.OSV360, tl.GLOMAP, has_osv=True), ["ffmpeg", "osvtool", "colmap"])
+        self.assertEqual(n(tl.OSV360, tl.GLOMAP, has_osv=False), ["ffmpeg", "colmap"])
+        self.assertEqual(n(tl.OSV360, tl.REALITYSCAN, has_osv=True, align=False), ["ffmpeg", "osvtool"])
+
+    def test_run_problems(self):
+        todo, missing = tl.run_problems({"source_kind": tl.OSV360}, {})
+        self.assertEqual(todo, ["Pick an input file or folder.", "Pick an output folder."])
+        (self.d / "a.OSV").write_bytes(b"x")
+        ff = self.touch(self.d / "ffmpeg.exe")
+        todo, missing = tl.run_problems({"source_kind": tl.OSV360, "source": str(self.d), "output": "x",
+                                         "method": tl.GLOMAP}, {"ffmpeg": ff})
+        self.assertEqual(todo, [])
+        self.assertEqual([m.split(" not found")[0] for m in missing], ["OpenOSV", "COLMAP"])
+        self.assertIn("github.com/Kemerd/OpenOSV", missing[0])
+        todo, missing = tl.run_problems({"source_kind": tl.DATASET, "source": str(self.d)}, {})
+        self.assertEqual((todo, missing), ([], []))
+
+
+class DialogsTest(unittest.TestCase):
+    def test_powershell_quoting(self):
+        with tempfile.TemporaryDirectory() as d:
+            start = os.path.join(d, "it's $here")
+            os.mkdir(start)
+            script = dialogs.powershell_script("Pick 'one'", dialogs.EXE_FILTER, start)
+        self.assertIn("$d.Title = 'Pick ''one'''", script)
+        self.assertIn("$d.InitialDirectory = '" + start.replace("'", "''") + "'", script)
+        self.assertIn("ShowDialog()", script)
+        self.assertNotIn("InitialDirectory", dialogs.powershell_script("x", dialogs.EXE_FILTER, "/no/such/dir"))
+
+
+if __name__ == "__main__":
+    unittest.main()
