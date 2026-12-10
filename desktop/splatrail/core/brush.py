@@ -14,7 +14,8 @@ Facts read from Brush's source (v0.3.0 tag and main, checked 2026-12-10):
 - It reads the COLMAP model it finds anywhere under the folder (cameras.bin before cameras.txt), and masks
   from a masks/ folder next to images/, named like the image (v0.3.0 matches the file stem: frame.png for
   frame.jpg). Mask white = keep, black = ignore.
-- GPU: WebGPU through wgpu/CubeCL (Vulkan or DX12), no CUDA. CUBECL_WGPU_DEFAULT_DEVICE=DiscreteGpu(N)
+- GPU: WebGPU through wgpu/CubeCL, no CUDA. The v0.3.0 Windows build asks for Vulkan only (seen on a GitHub
+  Windows runner: "requested_backends: Backends(VULKAN)"), so it needs a GPU driver with Vulkan. CUBECL_WGPU_DEFAULT_DEVICE=DiscreteGpu(N)
   picks the Nth discrete adapter instead of the default one.
 """
 from __future__ import annotations
@@ -183,8 +184,11 @@ def train(r: Runner, brush: str, dataset: Path, out: Path, *, steps: int, max_re
     if gpu >= 0:
         log(f"GPU: discrete GPU {gpu} (CUBECL_WGPU_DEFAULT_DEVICE=DiscreteGpu({gpu}))")
     state = {"iter": 0, "splats": 0}
+    tail: list[str] = []
 
     def on_line(line: str):
+        tail.append(line)
+        del tail[:-40]
         it = parse_iter(line)
         if it is not None and it >= state["iter"]:
             state["iter"] = it
@@ -195,7 +199,11 @@ def train(r: Runner, brush: str, dataset: Path, out: Path, *, steps: int, max_re
                 extra_txt = f", {state['splats']:,} splats" if state["splats"] else ""
                 on_progress(min(1.0, it / steps), f"Training: step {it:,} of {steps:,}{extra_txt}")
 
-    r.run(cmd, cwd=out, env=gpu_env(gpu, r.env), on_line=on_line)
+    try:
+        r.run(cmd, cwd=out, env=gpu_env(gpu, r.env), on_line=on_line)
+    except RuntimeError as e:
+        hint = explain_failure(tail)
+        raise RuntimeError(f"{e}. {hint}" if hint else str(e)) from None
     found = exports(export_dir)
     if not found:
         raise RuntimeError("Brush finished but wrote no .ply. Open the log (Copy log) and look at Brush's last lines; "
@@ -205,6 +213,20 @@ def train(r: Runner, brush: str, dataset: Path, out: Path, *, steps: int, max_re
     shutil.copy2(last, final)
     log(f"Finished at step {step}: {final} ({last.stat().st_size / 1e6:.0f} MB)")
     return final
+
+
+def explain_failure(lines: list[str]) -> str:
+    """A plain-language hint for the ways Brush is known to fail, from its last output lines."""
+    text = "\n".join(lines)
+    if "No possible adapter" in text or "requested_backends" in text:
+        return ("Brush found no usable GPU through Vulkan. Update the graphics driver (NVIDIA: the latest Game Ready "
+                "or Studio driver), and if the PC has two cards, pick the other one under Advanced > Training > GPU.")
+    if "out of memory" in text.lower() or "OutOfMemory" in text:
+        return ("The GPU ran out of memory. Use the Preview preset, a lower Max resolution, or a Max splats limit "
+                "under Advanced > Training.")
+    if "panicked" in text:
+        return "Brush crashed; its last lines are in the log (Copy log)."
+    return ""
 
 
 def open_in_brush_command(brush: str, ply: Path) -> list[str]:

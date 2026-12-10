@@ -78,7 +78,7 @@ steps = int(a[a.index(steps_flag) + 1]); every = int(a[a.index('--export-every')
 out = pathlib.Path(a[a.index('--export-path') + 1]); name = a[a.index('--export-name') + 1]
 assert pathlib.Path(a[0]).is_dir(), 'dataset folder first'
 if os.environ.get('FAKE_BRUSH_FAIL'):
-    print('wgpu error: no adapter'); sys.exit(3)
+    print("thread 'main' panicked: No possible adapter available for backend. requested_backends: Backends(VULKAN)"); sys.exit(3)
 digits = len(str(steps))
 for it in range(every, steps + 1, every):
     print(f'Refine iter {it}, {it * 10} splats.', flush=True)
@@ -172,6 +172,7 @@ class BrushTests(Base):
         with self.assertRaises(RuntimeError) as e:
             br.train(self.r, brush, ds, self.d / "out", steps=1000, max_resolution=1280)
         self.assertIn("exited with code 3", str(e.exception))
+        self.assertIn("no usable GPU", str(e.exception))
         with self.assertRaises(RuntimeError):
             br.train(self.r, "", ds, self.d / "out", steps=1000, max_resolution=1280)
 
