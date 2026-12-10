@@ -31,6 +31,7 @@ from .core import jobs
 from .core import paths
 from .core import phone as ph
 from .core import tools as tl
+from .core import updater as up
 from .core.tools import METHOD_LABELS, VIDEO
 from .viewer_server import ViewerServer
 
@@ -54,6 +55,10 @@ def load_settings(path: Path | None = None) -> dict:
     for k in ("train_anyway",):  # one-off choices never stick
         s[k] = jobs.DEFAULTS[k]
     return s
+
+
+def installer_mb(n: int) -> str:
+    return inst.mb(n)
 
 
 def save_settings(s: dict, path: Path | None = None):
@@ -136,8 +141,13 @@ class PathRow(QWidget):
 
 
 class MainWindow(QMainWindow):
+    # Background threads hand work to the window through this signal: it runs on the GUI thread.
+    # (QTimer.singleShot from a plain Python thread never fires.)
+    _ui_call = Signal(object)
+
     def __init__(self, viewer: ViewerServer | None = None):
         super().__init__()
+        self._ui_call.connect(self._run_ui_call)
         self.setWindowTitle(f"Splatrail {__version__}")
         self.resize(1400, 860)
         self.setAcceptDrops(True)
@@ -159,6 +169,19 @@ class MainWindow(QMainWindow):
         self.viewer_timer = QTimer(self, interval=2000, timeout=self._update_viewer)
         self.viewer_timer.start()
         threading.Thread(target=self._find_gpus, daemon=True).start()
+        self.release: up.Release | None = None
+        self._update_cancel = False
+        self._updating = False
+        self._show_update_result()
+        if paths.FROZEN and self.s.get("check_updates", True):
+            QTimer.singleShot(1500, lambda: self._check_updates(manual=False))
+
+    def later(self, fn):
+        """Run fn on the GUI thread (safe to call from any thread)."""
+        self._ui_call.emit(fn)
+
+    def _run_ui_call(self, fn):
+        fn()
 
     # ---- layout --------------------------------------------------------------------------------
     def _build(self):
@@ -171,6 +194,7 @@ class MainWindow(QMainWindow):
         title.setWordWrap(True)
         title.setStyleSheet("color: #8d929b;")
         lv.addWidget(title)
+        lv.addWidget(self._build_update_bar())
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight)
@@ -401,7 +425,233 @@ class MainWindow(QMainWindow):
         data.clicked.connect(lambda: (paths.DATA_DIR.mkdir(parents=True, exist_ok=True), open_folder(paths.DATA_DIR)))
         grid.addWidget(data, len(TOOL_KEYS), 2, 1, 2)
         v.addWidget(tp)
+
+        ug = QGroupBox("Updates")
+        ul = QGridLayout(ug)
+        self.build_label = QLabel()
+        self.build_label.setWordWrap(True)
+        ul.addWidget(self.build_label, 0, 0, 1, 2)
+        chk = QPushButton("Check for updates")
+        chk.clicked.connect(lambda: self._check_updates(manual=True))
+        ul.addWidget(chk, 1, 0)
+        self.rollback_btn = QPushButton("Go back to the previous version")
+        self.rollback_btn.setToolTip("Swap in the version that was replaced by the last update")
+        self.rollback_btn.clicked.connect(self._rollback)
+        ul.addWidget(self.rollback_btn, 1, 1)
+        auto = QCheckBox("Check for updates when Splatrail starts")
+        auto.setChecked(bool(self.s.get("check_updates", True)))
+        auto.toggled.connect(lambda on: self._set("check_updates", on))
+        ul.addWidget(auto, 2, 0, 1, 2)
+        v.addWidget(ug)
+        self._refresh_build_label()
         return w
+
+    # ---- updates -------------------------------------------------------------------------------
+    def _build_update_bar(self) -> QWidget:
+        self.update_bar = QFrame()
+        self.update_bar.setStyleSheet("QFrame#updateBar { background: #23324a; border-radius: 4px; }")
+        self.update_bar.setObjectName("updateBar")
+        h = QHBoxLayout(self.update_bar)
+        h.setContentsMargins(8, 6, 8, 6)
+        self.update_text = QLabel()
+        self.update_text.setWordWrap(True)
+        self.update_text.setStyleSheet("color: #e8edf5;")
+        h.addWidget(self.update_text, 1)
+        self.update_progress = QProgressBar(maximum=1000, value=0, textVisible=False)
+        self.update_progress.setFixedWidth(120)
+        self.update_progress.setVisible(False)
+        h.addWidget(self.update_progress)
+        self.update_btn = QPushButton("Update and restart")
+        self.update_btn.clicked.connect(self._start_update)
+        h.addWidget(self.update_btn)
+        self.update_cancel_btn = QPushButton("Cancel")
+        self.update_cancel_btn.setVisible(False)
+        self.update_cancel_btn.clicked.connect(self._cancel_update)
+        h.addWidget(self.update_cancel_btn)
+        self.update_bar.setVisible(False)
+        return self.update_bar
+
+    def _refresh_build_label(self):
+        if not hasattr(self, "build_label"):
+            return
+        if not paths.FROZEN:
+            root = up.git_root()
+            self.build_label.setText("Running from source" + (f" ({root}). Check for updates runs git pull."
+                                                               if root else "."))
+            self.rollback_btn.setVisible(False)
+            return
+        b = up.current_build()
+        self.build_label.setText(f"This build: {b.short}, {up.nice_date(b.built)}" + (f" from {b.ref}" if b.ref else "")
+                                 if b else "This build has no build information (made before updates existed).")
+        prev = up.previous_build()
+        self.rollback_btn.setVisible(prev is not None)
+        if prev is not None:
+            self.rollback_btn.setToolTip(f"Swap back to build {prev.short}, kept from before the last update")
+
+    def _show_update_result(self):
+        if not paths.FROZEN:
+            return
+        res = up.take_result()
+        if not res:
+            return
+        b = up.current_build()
+        if res == "ok":
+            msg = f"Updated to build {b.short if b else 'unknown'}." + (f" ({up.nice_date(b.built)})" if b else "")
+        else:
+            msg = "The update did not finish: " + res.removeprefix("failed:").strip()
+        self.status.setText(msg)
+        self._append(msg)
+        app_log("update result: " + res)
+
+    def _check_updates(self, manual: bool):
+        if self._updating:
+            return
+        if not paths.FROZEN:
+            self._update_from_source()
+            return
+        if manual:
+            self.status.setText("Checking for updates...")
+
+        def work():
+            try:
+                rel = up.fetch_release()
+                self.later(lambda: self._update_checked(rel, manual))
+            except up.UpdateError as e:
+                err = str(e)
+                app_log("update check: " + err)
+                if manual:
+                    self.later(lambda: self.status.setText("Update check failed: " + err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_checked(self, rel: up.Release, manual: bool):
+        cur = up.current_build()
+        if not up.is_update(cur, rel):
+            self.update_bar.setVisible(False)
+            if manual:
+                self.status.setText(f"Splatrail is up to date (build {rel.short}).")
+            return
+        self.release = rel
+        self.update_text.setText(f"<b>New build available</b>: {rel.short} from {up.nice_date(rel.published)}, "
+                                 f"{installer_mb(rel.size)}. You have {cur.short if cur else 'an older build'}.")
+        self.update_text.setToolTip(rel.notes)
+        self.update_btn.setVisible(True)
+        self.update_btn.setEnabled(True)
+        self.update_bar.setVisible(True)
+        if manual:
+            self.status.setText("A new build is available: press Update and restart at the top.")
+
+    def _start_update(self):
+        rel = self.release
+        if rel is None:
+            return
+        if self.job is not None:
+            QMessageBox.information(self, "Update", "Wait for the current job to finish (or cancel it), then update.")
+            return
+        if not up.can_write():
+            QMessageBox.warning(self, "Update", f"Splatrail cannot write to its own folder:\n{paths.APP_DIR}\n\n"
+                                "Move the Splatrail folder somewhere you own (Documents, for example) and update "
+                                f"from there, or download the zip by hand:\n{up.RELEASES_PAGE}")
+            return
+        if QMessageBox.question(
+                self, "Update Splatrail",
+                f"Download build {rel.short} ({installer_mb(rel.size)}) and restart Splatrail?\n\n"
+                "Your settings and downloaded tools are kept. The current version is kept as a backup and "
+                "Advanced > Updates can switch back to it.") != QMessageBox.Yes:
+            return
+        self._updating = True
+        self._update_cancel = False
+        self.run_btn.setEnabled(False)
+        self.update_btn.setVisible(False)
+        self.update_progress.setValue(0)
+        self.update_progress.setVisible(True)
+        self.update_cancel_btn.setVisible(True)
+        self.update_text.setText(f"Downloading build {rel.short}...")
+
+        def log(m):
+            self.later(lambda: self._append(m))
+
+        def progress(frac):
+            self.later(lambda: self.update_progress.setValue(int(frac * 1000)))
+
+        def work():
+            try:
+                z = up.download(rel, log=log, progress=progress, cancelled=lambda: self._update_cancel)
+                self.later(lambda: (self.update_text.setText("Unpacking..."), self.update_progress.setMaximum(0)))
+                up.stage(z, log=log)
+                self.later(self._finish_update)
+            except up.UpdateError as e:
+                err = str(e)
+                self.later(lambda: self._update_failed(err))
+            except Exception as e:  # noqa: BLE001
+                err = f"{type(e).__name__}: {e}"
+                app_log("update crashed: " + err)
+                self.later(lambda: self._update_failed(err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cancel_update(self):
+        self._update_cancel = True
+        self.update_text.setText("Cancelling...")
+
+    def _update_failed(self, err: str):
+        self._updating = False
+        self.run_btn.setEnabled(self.job is None)
+        self.update_progress.setVisible(False)
+        self.update_progress.setMaximum(1000)
+        self.update_cancel_btn.setVisible(False)
+        self.update_btn.setVisible(True)
+        self.update_text.setText(f"Update stopped: {err}")
+        self._append("Update stopped: " + err)
+
+    def _finish_update(self, source: str = "new"):
+        if self.job is not None:  # a job was started meanwhile: never swap under it
+            self._update_failed("a job started; update again when it finishes")
+            return
+        try:
+            up.launch_swap(paths.APP_DIR, os.getpid(), source)
+        except (up.UpdateError, OSError) as e:
+            self._update_failed(str(e))
+            return
+        app_log(f"update: swap started from {source}, quitting")
+        self.status.setText("Restarting to finish the update...")
+        self.close()
+
+    def _rollback(self):
+        prev = up.previous_build()
+        if prev is None:
+            return
+        if self.job is not None:
+            QMessageBox.information(self, "Go back", "Wait for the current job to finish (or cancel it) first.")
+            return
+        if QMessageBox.question(self, "Go back to the previous version",
+                                f"Restart Splatrail with build {prev.short}? The current build is kept as the "
+                                "backup, so you can switch again.") != QMessageBox.Yes:
+            return
+        try:
+            src = up.prepare_rollback()
+        except OSError as e:
+            QMessageBox.warning(self, "Go back", f"Could not prepare the previous version: {e}")
+            return
+        self._finish_update(src)
+
+    def _update_from_source(self):
+        root = up.git_root()
+        if root is None:
+            QMessageBox.information(self, "Update", "This copy was not cloned with git, so it cannot update "
+                                    f"itself. Download the newest build from:\n{up.RELEASES_PAGE}")
+            return
+        if QMessageBox.question(self, "Update", f"Run git pull in {root}?") != QMessageBox.Yes:
+            return
+        self.status.setText("Running git pull...")
+
+        def work():
+            try:
+                out = up.git_pull(root)
+                self.later(lambda: (self._append(out), self.status.setText(
+                    "Pulled the newest code. Close Splatrail and start it again to use it.")))
+            except (up.UpdateError, OSError, subprocess.SubprocessError) as e:
+                err = str(e)
+                self.later(lambda: (self._append(err), self.status.setText("git pull failed (see the log).")))
+        threading.Thread(target=work, daemon=True).start()
 
     def _build_viewer(self) -> QWidget:
         box = QWidget()
@@ -534,7 +784,7 @@ class MainWindow(QMainWindow):
 
     def _find_gpus(self):
         self.gpus = gp.list_gpus()
-        QTimer.singleShot(0, self._fill_gpus)
+        self.later(self._fill_gpus)
 
     def _fill_gpus(self):
         self._loading = True
@@ -611,7 +861,7 @@ class MainWindow(QMainWindow):
 
     def _start(self, kind: str, extra_settings: dict | None = None, reuse_images: bool = False,
                dataset: str | None = None, key: str = ""):
-        if self.job is not None:
+        if self.job is not None or self._updating:
             return
         settings = dict(self.s)
         settings.update(extra_settings or {})
@@ -868,10 +1118,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 import fetch_vendor  # desktop/fetch_vendor.py, on sys.path when run from source
                 fetch_vendor.fetch(viewer.root / "vendor", log=lambda m: None)
-                QTimer.singleShot(0, lambda: (w._append("Viewer ready."), w.web and w.web.reload()))
+                w.later(lambda: (w._append("Viewer ready."), w.web and w.web.reload()))
             except Exception as e:  # noqa: BLE001
                 err = str(e)
-                QTimer.singleShot(0, lambda: w._append(f"Could not download the viewer: {err}"))
+                w.later(lambda: w._append(f"Could not download the viewer: {err}"))
         threading.Thread(target=fetch, daemon=True).start()
     app_log(f"started Splatrail {__version__} frozen={paths.FROZEN}")
     code = app.exec()

@@ -95,6 +95,16 @@ def _check_viewer(report: dict, seconds: float = 45):
         raise RuntimeError("viewer page did not start (no script ran)")
 
 
+def _check_build(report: dict):
+    """The packaged app knows its commit (the updater compares it with GitHub's newest build)."""
+    from .core import updater as up
+    b = up.current_build()
+    if b is None or not b.commit:
+        raise RuntimeError("build_info.json missing next to the exe")
+    report["build"] = {"commit": b.commit, "ref": b.ref, "built": b.built}
+    up.swap_command(Path(tempfile.mkdtemp(prefix="splatrail-swap-")), 0)  # the swap script can be written
+
+
 def run(report_path: str) -> int:
     report: dict = {"checks": {}, "python": sys.version, "frozen": bool(getattr(sys, "frozen", False))}
     from . import __version__
@@ -105,9 +115,12 @@ def run(report_path: str) -> int:
     checks = [("imports", lambda rep: __import__("splatrail.ui")),
               ("worker", _check_worker),
               ("viewer", _check_viewer),
-              ("brush", _check_brush)]
+              ("brush", _check_brush),
+              ("build", _check_build)]
     if os.environ.get("SPLATRAIL_SELFTEST_REQUIRE_BRUSH"):
         required.append("brush")
+    if paths.FROZEN:
+        required.append("build")
     for name, fn in checks:
         try:
             fn(report)

@@ -9,6 +9,7 @@ COLMAP, FFmpeg and OpenOSV are not bundled: the app downloads them on the first 
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ sys.path.insert(0, str(HERE))
 
 import fetch_vendor  # noqa: E402
 from splatrail import __version__  # noqa: E402
-from splatrail.core import installer  # noqa: E402
+from splatrail.core import installer, updater  # noqa: E402
 
 README = """Splatrail {version}
 ====================
@@ -32,6 +33,9 @@ The first Run downloads COLMAP (about 400 MB) and FFmpeg into %LOCALAPPDATA%\\Sp
 OpenOSV too if you use .osv clips. Brush (the trainer) is already inside this folder.
 
 Keep this folder together: Splatrail.exe needs _internal and tools next to it.
+To update, press "Update" in the app (or Advanced > Updates). It downloads the newest build into _update,
+swaps the files on restart and keeps the old version in _update\\previous. Your settings and the
+downloaded tools are kept.
 Problems: press "Copy log" in the app and paste the log into an issue at
 https://github.com/CornyBirdy/Splatrail/issues
 """
@@ -48,6 +52,13 @@ Pillow: MIT-CMU licence, https://python-pillow.org
 
 Downloaded on first use, not shipped here: COLMAP (BSD), FFmpeg (gyan.dev builds, GPL), OpenOSV.
 """
+
+
+def _git(*args) -> str:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, cwd=HERE, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
 
 
 def main():
@@ -74,6 +85,10 @@ def main():
     brush_dir = app / "tools" / "brush"
     for lic in brush_dir.rglob("LICENSE*") if brush_dir.exists() else []:
         print("  Brush licence:", lic)
+    commit = os.environ.get("GITHUB_SHA") or _git("rev-parse", "HEAD")
+    ref = os.environ.get("GITHUB_REF_NAME") or _git("rev-parse", "--abbrev-ref", "HEAD")
+    updater.write_build_info(app, commit, ref, __version__)
+    print(f"  build {commit[:7]} from {ref}")
     print("5/5 zip")
     zpath = dist / f"Splatrail-{__version__}-windows-x64.zip"
     zpath.unlink(missing_ok=True)

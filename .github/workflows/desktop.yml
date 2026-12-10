@@ -54,6 +54,9 @@ jobs:
           $p = Start-Process -FilePath "dist\Splatrail\Splatrail.exe" -ArgumentList "--selftest", "$env:RUNNER_TEMP\selftest.json" -Wait -PassThru
           Get-Content "$env:RUNNER_TEMP\selftest.json"
           if ($p.ExitCode -ne 0) { throw "self-test failed (exit $($p.ExitCode))" }
+      - name: Update in place (swap script on copies of the packaged app)
+        working-directory: desktop
+        run: python packaging/update_smoke.py dist\Splatrail
       - name: Brush smoke training (software GPU, may not be supported)
         working-directory: desktop
         continue-on-error: true

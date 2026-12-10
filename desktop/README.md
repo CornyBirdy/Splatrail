@@ -23,6 +23,14 @@ Downloads go to `%LOCALAPPDATA%\Splatrail\tools`. Tools the Splatrail Prep Licht
 [`desktop-dev` test build](https://github.com/CornyBirdy/Splatrail/releases/tag/desktop-dev) (or a `desktop-v*`
 release), unzip anywhere, double-click **Splatrail.exe**. Nothing to install.
 
+**Updating:** when a newer build is on GitHub the window shows **Update and restart** at the top (it checks on
+start; Advanced > Updates has *Check for updates*). It downloads the zip into `_update` next to Splatrail.exe,
+checks its sha256, and after Splatrail closes a small PowerShell script swaps the files, keeps the old version in
+`_update\previous` (*Go back to the previous version* swaps it back) and starts the new one. Settings and the
+downloaded tools in `%LOCALAPPDATA%\Splatrail` are not touched. From a git checkout, *Check for updates* runs
+`git pull --ff-only` instead. The update follows the `desktop-dev` build, which the workflow republishes on every
+push.
+
 **From source:** double-click **`Start Splatrail.bat`** in this folder. The first start makes a private Python
 environment in `%LOCALAPPDATA%\Splatrail\venv` (it offers to install Python 3.12 with winget if there is none);
 later starts open the window straight away. Brush is downloaded on the first Run instead of being bundled.
@@ -79,5 +87,7 @@ python splatrail_app.py
 
 The GitHub workflow `.github/workflows/desktop.yml` runs the tests on Linux, builds the zip on Windows,
 self-tests the packaged exe there (imports, a job through `--worker`, the viewer page, `brush_app.exe --help`),
-tries a 300-step Brush training on the runner's software GPU, and publishes the zip as the `desktop-dev`
+swaps copies of the packaged app with the real update script (`packaging/update_smoke.py`, including a swap that
+fails half way and must put the old files back), tries a 300-step Brush training on the runner's software GPU,
+and publishes the zip as the `desktop-dev`
 pre-release.
