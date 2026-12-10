@@ -1,0 +1,91 @@
+name: Splatrail Desktop
+
+on:
+  push:
+    branches: ["splatrail4desktop", "claude/**"]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+    tags: ["desktop-v*"]
+  pull_request:
+    branches: ["splatrail4desktop"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install Pillow pytest
+      - name: Tests
+        working-directory: desktop
+        run: python -m pytest -q tests
+
+  windows:
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        working-directory: desktop
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build portable zip
+        working-directory: desktop
+        run: python packaging/build_windows.py
+      - name: Self-test the packaged app
+        working-directory: desktop
+        shell: pwsh
+        env:
+          SPLATRAIL_SELFTEST_REQUIRE_BRUSH: "1"
+          SPLATRAIL_DATA: ${{ runner.temp }}\splatrail-data
+        run: |
+          $p = Start-Process -FilePath "dist\Splatrail\Splatrail.exe" -ArgumentList "--selftest", "$env:RUNNER_TEMP\selftest.json" -Wait -PassThru
+          Get-Content "$env:RUNNER_TEMP\selftest.json"
+          if ($p.ExitCode -ne 0) { throw "self-test failed (exit $($p.ExitCode))" }
+      - name: Update in place (swap script on copies of the packaged app)
+        working-directory: desktop
+        run: python packaging/update_smoke.py dist\Splatrail
+      - name: Brush smoke training (software GPU, may not be supported)
+        working-directory: desktop
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $brush = Get-ChildItem -Recurse -Filter brush_app.exe dist\Splatrail\tools | Select-Object -First 1
+          python packaging/brush_smoke.py $brush.FullName "$env:RUNNER_TEMP\brush-smoke"
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Splatrail-windows-x64
+          path: desktop/dist/Splatrail-*-windows-x64.zip
+          retention-days: 30
+          compression-level: 0
+      - name: Publish test build (rolling pre-release "desktop-dev")
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete desktop-dev --cleanup-tag -y || true
+          gh release create desktop-dev desktop/dist/Splatrail-*-windows-x64.zip --prerelease \
+            --target "$GITHUB_SHA" --title "Splatrail Desktop (test build)" \
+            --notes "Test build from ${GITHUB_REF_NAME} at ${GITHUB_SHA::7}. Unzip anywhere and double-click Splatrail.exe."
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" desktop/dist/Splatrail-*-windows-x64.zip \
+            --title "Splatrail Desktop ${GITHUB_REF_NAME#desktop-v}" --generate-notes
