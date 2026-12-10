@@ -80,9 +80,33 @@ class T(unittest.TestCase):
                           ("--ffmpeg", "/usr/bin/ffmpeg")):
             self.assertEqual(argv[argv.index(flag) + 1], val)
         self.assertIn("--all", argv)
+        for flag, val in (("--engine", "classic"), ("--hw", "cuda"), ("--codec", "hevc_nvenc")):
+            self.assertEqual(argv[argv.index(flag) + 1], val)  # the fast set comes first
         # Second run reuses the stitched file, no new osvtool call.
         osv.stitch_osv(self.r, tool, "", clip, out)
         self.assertEqual(len((self.d / "osvtool.log").read_text().splitlines()), 1)
+
+    def test_stitch_falls_back_when_fast_settings_fail(self):
+        src = self.d / "src.mp4"
+        make_equirect(src, 1)
+        tool = fake_tool(self.d, "osvtool", f"""
+            if '--engine' in a:
+                print('error: unknown option --engine'); sys.exit(2)
+            shutil.copyfile({str(src)!r}, a[a.index('--out') + 1])
+        """)
+        clip = self.d / "c.osv"
+        clip.write_bytes(b"osv")
+        out = osv.stitch_osv(self.r, tool, "", clip, self.d / "c_360.mp4", size="6400x3200")
+        self.assertTrue(out.exists())
+        calls = (self.d / "osvtool.log").read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--purpose interactive", calls[1])
+        self.assertIn("--size 6400x3200", calls[1])
+
+    def test_equirect_size(self):
+        self.assertEqual(osv.equirect_size(osv.ViewSpec(size=1600, fov=90)), "6400x3200")
+        self.assertEqual(osv.equirect_size(osv.ViewSpec(size=1000, fov=90)), "4032x2016")
+        self.assertEqual(osv.equirect_size(osv.ViewSpec(size=3000, fov=60)), "7680x3840")
 
     def test_stitch_failure_raises(self):
         tool = fake_tool(self.d, "osvtool", "sys.exit(3)\n")

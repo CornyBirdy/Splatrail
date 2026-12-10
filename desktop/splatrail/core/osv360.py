@@ -68,27 +68,68 @@ def check_osvtool(osvtool: str) -> None:
         raise RuntimeError(f"osvtool.exe not found at: {osvtool}")
 
 
+# Stitch settings, fastest first. The fast set is the one benchmarked on an RTX 5070 Ti in the OpenOSV-Extras
+# viewer (classic engine + CUDA decode + blend: 29.7 fps against 14 fps for the plug-in engine at 2880x1440),
+# with NVENC encoding instead of CPU x265. Each later set is tried only if the one before fails (no NVIDIA
+# card, an older osvtool without these options).
+STITCH_FAST = ["--engine", "classic", "--hw", "cuda", "--device", "cuda", "--blend", "--codec", "hevc_nvenc"]
+STITCH_PLUGIN_NVENC = ["--purpose", "interactive", "--codec", "hevc_nvenc"]
+STITCH_QUALITY = ["fast", "best"]  # setting osv_quality: 0 fast, 1 best (plug-in engine, every analysis)
+
+
+def stitch_attempts(quality: int) -> list[tuple[str, list[str]]]:
+    if quality == 1:
+        return [("best quality (plug-in engine, NVENC)", ["--codec", "hevc_nvenc"]),
+                ("best quality (plug-in engine)", [])]
+    return [("fast (classic engine, CUDA decode, NVENC)", STITCH_FAST),
+            ("plug-in engine, NVENC", STITCH_PLUGIN_NVENC),
+            ("plug-in engine, CPU encode", [])]
+
+
+def equirect_size(spec: "ViewSpec", cap: int = 7680) -> str:
+    """The equirect size the flat views need: view pixels per degree times 360, rounded up to 64.
+    Default views (1600 px over 90 degrees) need 6400x3200; rendering more is wasted time."""
+    w = math.ceil(spec.size * 360.0 / spec.fov / 64.0) * 64
+    w = max(1024, min(cap, w))
+    return f"{w}x{w // 2}"
+
+
 def stitch_osv(r: Runner, osvtool: str, ffmpeg: str, clip: Path, out_mp4: Path, *, stab: str = "off",
-               extra_args: str = "") -> Path:
-    """Render one .osv to an equirect .mp4 with OpenOSV. Skips the render if out_mp4 already exists."""
+               extra_args: str = "", quality: int = 0, size: str = "") -> Path:
+    """Render one .osv to an equirect .mp4 with OpenOSV. Skips the render if out_mp4 already exists.
+
+    OpenOSV has no "every Nth frame" option (only --frame, --range, --all), so the whole clip is stitched once
+    and reused by every later run in the same output folder."""
     check_osvtool(osvtool)
     if out_mp4.exists() and out_mp4.stat().st_size > 0:
         r.log(f"Already stitched, reusing {out_mp4.name} (delete it to stitch again)")
         return out_mp4
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_mp4.with_name(out_mp4.stem + ".partial.mp4")
-    if tmp.exists():
-        tmp.unlink()
-    cmd = [osvtool, "render", str(clip), "--all", "--mode", "equirect", "--color", "709",
-           "--stab", stab, "--crf", "16", "--no-audio", "--out", str(tmp)]
+    base = [osvtool, "render", str(clip), "--all", "--mode", "equirect", "--color", "709",
+            "--stab", stab, "--crf", "18", "--no-audio", "--out", str(tmp)]
+    if size:
+        base += ["--size", size]
     if ffmpeg:
-        cmd += ["--ffmpeg", ffmpeg]
-    cmd += extra_args.split()
-    r.run(cmd)
-    if not tmp.exists() or tmp.stat().st_size == 0:
-        raise RuntimeError(f"osvtool finished but wrote no video for {clip.name}.")
-    tmp.replace(out_mp4)
-    return out_mp4
+        base += ["--ffmpeg", ffmpeg]
+    attempts = stitch_attempts(quality)
+    last_err: Exception | None = None
+    for i, (label, flags) in enumerate(attempts):
+        if tmp.exists():
+            tmp.unlink()
+        r.log(f"Stitching {clip.name}: {label}")
+        try:
+            r.run(base + flags + extra_args.split())
+        except RuntimeError as e:
+            last_err = e
+            if i + 1 < len(attempts):
+                r.log(f"That stitch setting failed ({e}); trying the next one.")
+            continue
+        if tmp.exists() and tmp.stat().st_size > 0:
+            tmp.replace(out_mp4)
+            return out_mp4
+        last_err = RuntimeError(f"osvtool finished but wrote no video for {clip.name}.")
+    raise last_err or RuntimeError(f"osvtool could not stitch {clip.name}.")
 
 
 @dataclass

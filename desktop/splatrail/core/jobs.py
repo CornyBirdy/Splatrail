@@ -32,7 +32,7 @@ DEFAULTS = {
     "method": GLOMAP, "matching": 0, "loop_detection": True, "seq_overlap": 0,
     "min_registered": 0.3, "train_anyway": False,
     # 360 / .osv
-    "osv_stab": 0, "osv_extra": "", "views": 6, "view_fov": 90.0, "view_pitch": 0.0, "view_size": 1600,
+    "osv_stab": 0, "osv_extra": "", "osv_quality": 0, "views": 6, "view_fov": 90.0, "view_pitch": 0.0, "view_size": 1600,
     "drop_views": "", "mask": True, "op_yaw": 180.0, "op_width": 70.0, "nadir": 40.0, "align360": True,
     # phone capture
     "phone_mode": ph.REFINE,
@@ -217,7 +217,8 @@ class Jobs:
                     self._set(f"Stitching {clip.name} with OpenOSV ({i + 1}/{n})", 0.02 + 0.4 * i / n)
                     video = osv.stitch_osv(r, s["osvtool"], s["ffmpeg"], clip,
                                            out / "stitched" / f"{clip.stem}_360.mp4",
-                                           stab=osv.STAB_MODES[s["osv_stab"]], extra_args=s["osv_extra"])
+                                           stab=osv.STAB_MODES[s["osv_stab"]], extra_args=s["osv_extra"],
+                                           quality=int(s["osv_quality"]), size=osv.equirect_size(spec))
                 self._set(f"Cutting views from {video.name} ({i + 1}/{n})", 0.02 + 0.4 * (i + 0.7) / n)
                 prefix = f"{clip.stem}_" if n > 1 else ""
                 k = osv.split_equirect(r, s["ffmpeg"], video, images, prefix, s["fps"], spec)
@@ -332,6 +333,7 @@ class Jobs:
         if not s["output"]:
             raise RuntimeError("Pick an output folder.")
         r.env = gp.tool_env(int(s["gpu"]))
+        self._log_gpu(r.env)
         self._ensure_tools(r)
         training = bool(s["train"]) and not (int(s["source_kind"]) == OSV360 and not s["align360"])
         self._stage(0.0, 0.45 if training else 1.0)
@@ -345,6 +347,15 @@ class Jobs:
         self._gate()
         self._stage(0.45, 1.0)
         self._job_train(r)
+
+    def _log_gpu(self, env: dict):
+        cuda = env.get("CUDA_VISIBLE_DEVICES")
+        if cuda is None:
+            return
+        names = {str(g.index): g.name for g in gp.list_gpus()}
+        self.log(f"GPU for COLMAP and OpenOSV (CUDA): {names.get(cuda, 'GPU ' + cuda)}"
+                 + (f"; Brush: discrete GPU {env['CUBECL_WGPU_DEFAULT_DEVICE']}"
+                    if env.get("CUBECL_WGPU_DEFAULT_DEVICE") else "; Brush: its default GPU"))
 
     def _job_train_only(self, r):
         r.env = gp.tool_env(int(self.s["gpu"]))
