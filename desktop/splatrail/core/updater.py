@@ -261,7 +261,7 @@ try {
   Log "done: moved $($out.Count) old items to $prev, $($in.Count) new items in"
   Set-Content -LiteralPath $resultFile -Value 'ok'
 } catch {
-  $err = $_.Exception.Message
+  $err = $_.Exception.Message.TrimEnd('.')
   Log "failed: $err; putting the old files back"
   if (-not (Test-Path -LiteralPath $src)) { New-Item -ItemType Directory -Path $src | Out-Null }
   foreach ($n in $in) { try { MoveRetry (Join-Path $AppDir $n) (Join-Path $src $n) } catch { Log "restore: $_" } }

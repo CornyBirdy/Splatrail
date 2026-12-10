@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -58,11 +59,16 @@ def real_app(dist_app: Path, tmp: Path):
     (new / up.BUILD_INFO).write_text(json.dumps({"commit": "smoke-new", "ref": "smoke"}), encoding="utf-8")
     (new / "only-in-new.txt").write_text("new")
     (app / "only-in-old.txt").write_text("old")
-    # A running Splatrail.exe from this folder: the self-test takes a while and then exits by itself.
-    proc = subprocess.Popen([str(app / up.EXE), "--selftest", str(tmp / "running-selftest.json")])
-    time.sleep(2)
+    # The real window, running from this folder; it is closed 8 s later, as if the user quit.
+    proc = subprocess.Popen([str(app / up.EXE)])
+    time.sleep(3)
+    check(proc.poll() is None, "Splatrail window is running")
+    killer = threading.Timer(8, proc.kill)
+    killer.start()
+    t0 = time.monotonic()
     code, result = swap(app, proc.pid)
-    check(proc.poll() is not None, "the script waited for Splatrail to close")
+    killer.cancel()
+    check(proc.poll() is not None and time.monotonic() - t0 > 6, "the script waited for Splatrail to close")
     check(code == 0 and result == "ok", "swap reported ok")
     check(commit_of(app) == "smoke-new", "new build in place")
     check((app / "only-in-new.txt").exists() and not (app / "only-in-old.txt").exists(), "old files moved out")
