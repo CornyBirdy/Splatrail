@@ -1,0 +1,5 @@
+# Splatrail Desktop, run from source (Start Splatrail.bat installs these into its own venv).
+PySide6-Essentials==6.12.1
+PySide6-Addons==6.12.1
+PySide6-WebEngine==6.12.1.140
+Pillow>=10
