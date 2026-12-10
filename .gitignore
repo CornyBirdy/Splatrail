@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+/desktop/build/
+/desktop/dist/
+/desktop/splatrail/viewer/vendor/
+.pytest_cache/
